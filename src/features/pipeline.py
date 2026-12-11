@@ -50,6 +50,12 @@ CONTEXT_FEATURES: tuple[str, ...] = (
     "feat_race_distance",
     "feat_log_first_prize",
     "feat_has_bet_dist",
+    "feat_is_coldblood",
+    "feat_is_mare_race",
+    "feat_track_heavy_or_dead",
+    "feat_is_se",
+    "feat_is_no",
+    "feat_is_fr",
 )
 CARD_FEATURES: tuple[str, ...] = (
     "feat_post_position",
@@ -107,6 +113,8 @@ HISTORY_FEATURES: tuple[str, ...] = (
     "feat_trainer_market_resid",
     "feat_post_win_rate",
     "feat_post_market_resid",
+    "feat_track_post_win_rate",
+    "feat_track_post_market_resid",
 )
 # Features that also get a race-relative version (value minus the race mean over
 # active starters), which tree models cannot derive from a single row.
@@ -134,6 +142,10 @@ RELATIVE_BASES: tuple[str, ...] = (
     "feat_horse_elo_rating",
     "feat_driver_elo_rating",
     "feat_trainer_elo_rating",
+    "feat_log_start_points",
+    "feat_conv_km_time",
+    "feat_conv_record_time",
+    "feat_track_post_win_rate",
 )
 RELATIVE_FEATURES: tuple[str, ...] = tuple(f"{name}_rel" for name in RELATIVE_BASES)
 TIME_MODEL_FEATURES: tuple[str, ...] = (
@@ -199,6 +211,7 @@ class FeatureConfig:
     prior_strength: float = 5.0
     person_prior_strength: float = 30.0
     post_prior_strength: float = 50.0
+    track_post_prior_strength: float = 25.0
     default_win_prior: float = 0.08
     default_top3_prior: float = 0.25
     default_gallop_prior: float = 0.15
@@ -251,7 +264,9 @@ _INPUT_COLUMNS: dict[str, pl.DataType] = {
     "first_prize_sek": pl.Int64(),
     "start_method": pl.String(),
     "track_id": pl.Int64(),
+    "track_country": pl.String(),
     "track_condition": pl.String(),
+    "race_name": pl.String(),
     "is_spartrappa": pl.Boolean(),
     **{
         f"{entity}_{period}_{field}": pl.Int64()
@@ -269,7 +284,9 @@ _RACE_JOIN_COLUMNS: tuple[str, ...] = (
     "first_prize_sek",
     "start_method",
     "track_id",
+    "track_country",
     "track_condition",
+    "race_name",
     "is_spartrappa",
     "scheduled_start_time",
     "race_number",
@@ -435,6 +452,9 @@ def _add_prerace_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.DataFr
     last5_odds = pl.col("horse_last5_avg_odds")
     log_money = pl.col("feat_log_horse_money")
     record = _plausible_km_time(pl.col("horse_record_seconds"))
+    race_name_lower = pl.col("race_name").fill_null("").str.to_lowercase()
+    track_cond_lower = pl.col("track_condition").fill_null("").str.to_lowercase()
+    track_country_upper = pl.col("track_country").fill_null("").str.to_uppercase()
 
     return (
         starts.with_columns(
@@ -496,6 +516,26 @@ def _add_prerace_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.DataFr
             pl.coalesce("feat_log_bet_dist_prob", "feat_log_implied_prob").alias("_log_crowd"),
             pl.col("_has_dist").cast(pl.Float64).alias("feat_has_bet_dist"),
             pl.col("is_spartrappa").fill_null(False).cast(pl.Float64).alias("feat_is_spartrappa"),
+            (
+                race_name_lower.str.contains("kallblod")
+                | (record.median().over("race_id") >= 84.0).fill_null(False)
+            )
+            .cast(pl.Float64)
+            .alias("feat_is_coldblood"),
+            (
+                race_name_lower.str.contains("sto")
+                | (
+                    (pl.col("horse_sex") == "mare").filter(pl.col("_active")).all().over("race_id")
+                ).fill_null(False)
+            )
+            .cast(pl.Float64)
+            .alias("feat_is_mare_race"),
+            track_cond_lower.is_in(["dead", "heavy", "winter"])
+            .cast(pl.Float64)
+            .alias("feat_track_heavy_or_dead"),
+            (track_country_upper == "SE").cast(pl.Float64).alias("feat_is_se"),
+            (track_country_upper == "NO").cast(pl.Float64).alias("feat_is_no"),
+            (track_country_upper == "FR").cast(pl.Float64).alias("feat_is_fr"),
             is_auto.cast(pl.Float64).alias("feat_is_auto_start"),
             pl.col("first_prize_sek")
             .cast(pl.Float64)
@@ -624,7 +664,7 @@ class _HorseStart:
     race_date: date
     is_winner: int
     is_top3: int
-    galloped: int
+    galloped: int | None
     km_time: float | None
     conv_km_2140: float | None
     rel_km_time: float | None
@@ -719,6 +759,8 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
     implied = indexed["_implied_prob"].to_list()
     is_auto = (indexed["start_method"] == "auto").fill_null(False).to_list()
     posts = indexed["post_position"].to_list()
+    track_ids = indexed["track_id"].to_list()
+    track_countries = indexed["track_country"].to_list()
     distances = indexed["distance"].cast(pl.Float64).fill_null(2140.0).to_list()
     race_distances = indexed["feat_race_distance"].cast(pl.Float64).fill_null(2140.0).to_list()
     handicaps = indexed["feat_distance_handicap"].cast(pl.Float64).fill_null(0.0).to_list()
@@ -781,6 +823,8 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
     }
     post_win_rate = np.full(n, cfg.default_win_prior, dtype=np.float64)
     post_resid = np.zeros(n, dtype=np.float64)
+    track_post_win_rate = np.full(n, cfg.default_win_prior, dtype=np.float64)
+    track_post_resid = np.zeros(n, dtype=np.float64)
 
     horse_hist: dict[object, deque[_HorseStart]] = defaultdict(deque)
     person_hist: dict[str, dict[object, _RollingTally]] = {
@@ -794,6 +838,8 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
     }
     # Per (auto start, post position): [starts, wins, market residual], never windowed.
     post_hist: dict[tuple[bool, int], list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
+    # Per (track_id, auto start, post position): [starts, wins, market residual].
+    track_post_hist: dict[tuple[int, bool, int], list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
 
     idx = 0
     while idx < n:
@@ -831,12 +877,14 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
                         cfg.default_top3_prior,
                         cfg.prior_strength,
                     )
-                    horse_gallop_rate[row_i] = _smoothed_rate(
-                        sum(e.galloped for e in recent),
-                        count,
-                        cfg.default_gallop_prior,
-                        cfg.prior_strength,
-                    )
+                    gallop_obs = [e.galloped for e in recent if e.galloped is not None]
+                    if gallop_obs:
+                        horse_gallop_rate[row_i] = _smoothed_rate(
+                            sum(gallop_obs),
+                            len(gallop_obs),
+                            cfg.default_gallop_prior,
+                            cfg.prior_strength,
+                        )
                     horse_avg_km[row_i] = _mean_or_nan([e.km_time for e in recent])
                     horse_avg_rel_km[row_i] = _mean_or_nan([e.rel_km_time for e in recent])
                     horse_avg_finish[row_i] = sum(e.finish_pct for e in recent) / count
@@ -900,12 +948,34 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
 
             post = posts[row_i]
             if post is not None:
-                stats = post_hist.get((bool(is_auto[row_i]), int(post)))
+                auto_flag = bool(is_auto[row_i])
+                post_int = int(post)
+                stats = post_hist.get((auto_flag, post_int))
+                global_p_win = cfg.default_win_prior
+                global_p_resid = 0.0
                 if stats is not None:
-                    post_win_rate[row_i] = _smoothed_rate(
+                    global_p_win = _smoothed_rate(
                         stats[1], stats[0], cfg.default_win_prior, cfg.post_prior_strength
                     )
-                    post_resid[row_i] = stats[2] / (stats[0] + cfg.post_prior_strength)
+                    global_p_resid = stats[2] / (stats[0] + cfg.post_prior_strength)
+                    post_win_rate[row_i] = global_p_win
+                    post_resid[row_i] = global_p_resid
+                tid = track_ids[row_i]
+                tp_stats = (
+                    track_post_hist.get((int(tid), auto_flag, post_int))
+                    if tid is not None
+                    else None
+                )
+                if tp_stats is not None:
+                    track_post_win_rate[row_i] = _smoothed_rate(
+                        tp_stats[1], tp_stats[0], global_p_win, cfg.track_post_prior_strength
+                    )
+                    track_post_resid[row_i] = (
+                        tp_stats[2] + cfg.track_post_prior_strength * global_p_resid
+                    ) / (tp_stats[0] + cfg.track_post_prior_strength)
+                else:
+                    track_post_win_rate[row_i] = global_p_win
+                    track_post_resid[row_i] = global_p_resid
 
         # Pass 2: record completed non-scratched results from current_day for future days only.
         for row_i in range(idx, day_end):
@@ -935,12 +1005,15 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
                     else None
                 )
                 bf_reported = front_shoes[row_i] is not None and back_shoes[row_i] is not None
+                country = track_countries[row_i]
+                # ATG only reports galloped flags for SE and NO (null country allowed for tests).
+                gallop_reported = country is None or str(country).upper() in ("SE", "NO")
                 horse_hist[hkey].append(
                     _HorseStart(
                         race_date=current_day,
                         is_winner=won,
                         is_top3=top3,
-                        galloped=1 if bool(gallopeds[row_i]) else 0,
+                        galloped=(1 if bool(gallopeds[row_i]) else 0) if gallop_reported else None,
                         km_time=km_val,
                         conv_km_2140=conv_2140,
                         rel_km_time=rel_km_times[row_i],
@@ -962,10 +1035,18 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
                     person_hist[entity][key].add(current_day, won, top3, resid)
             post = posts[row_i]
             if post is not None:
-                stats = post_hist[(bool(is_auto[row_i]), int(post))]
+                auto_flag = bool(is_auto[row_i])
+                post_int = int(post)
+                stats = post_hist[(auto_flag, post_int)]
                 stats[0] += 1.0
                 stats[1] += won
                 stats[2] += resid
+                tid = track_ids[row_i]
+                if tid is not None:
+                    tp_stats = track_post_hist[(int(tid), auto_flag, post_int)]
+                    tp_stats[0] += 1.0
+                    tp_stats[1] += won
+                    tp_stats[2] += resid
 
         idx = day_end
 
@@ -992,6 +1073,8 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
         pl.Series("feat_trainer_market_resid", person_out["trainer"][2]),
         pl.Series("feat_post_win_rate", post_win_rate),
         pl.Series("feat_post_market_resid", post_resid),
+        pl.Series("feat_track_post_win_rate", track_post_win_rate),
+        pl.Series("feat_track_post_market_resid", track_post_resid),
         nullable("feat_conv_km_time", conv_km_time),
         nullable("feat_conv_record_time", conv_record_time),
         pl.Series("feat_handicap_penalty_sec", handicap_penalty_sec),

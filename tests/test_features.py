@@ -265,3 +265,59 @@ def test_pre_deadline_feature_set_excludes_win_odds_inside_pool_races() -> None:
         .select(same_race)
         .equals(build_features(doubled_odds).filter(day1).select(same_race))
     )
+
+
+def test_domain_context_track_post_and_gallop_country_filtering() -> None:
+    base = _sample_multi_day_starts()
+    races = pl.DataFrame(
+        [
+            {
+                "race_id": "2025-10-01_14_1",
+                "track_id": 14,
+                "track_country": "SE",
+                "track_condition": "dead",
+                "race_name": "Kallblodslopp - Ston",
+                "start_method": "auto",
+            },
+            {
+                "race_id": "2025-10-20_14_1",
+                "track_id": 14,
+                "track_country": "FR",
+                "track_condition": "light",
+                "race_name": "Prix de Vincennes",
+                "start_method": "auto",
+            },
+            {
+                "race_id": "2025-11-15_14_1",
+                "track_id": 14,
+                "track_country": "SE",
+                "track_condition": "light",
+                "race_name": "V85-1",
+                "start_method": "auto",
+            },
+        ]
+    )
+    # Horse 100 gallops in SE (day 1), then races in FR (day 2, where gallops are unreported).
+    df = base.with_columns(
+        pl.when((pl.col("race_date") == "2025-10-01") & (pl.col("horse_id") == 100))
+        .then(True)
+        .otherwise(False)
+        .alias("galloped")
+    )
+    feats = build_features(df, races)
+
+    day1 = feats.filter(pl.col("race_date") == "2025-10-01").sort("start_number")
+    assert day1["feat_is_coldblood"].to_list() == [1.0, 1.0]
+    assert day1["feat_is_mare_race"].to_list() == [1.0, 1.0]
+    assert day1["feat_track_heavy_or_dead"].to_list() == [1.0, 1.0]
+    assert day1["feat_is_se"].to_list() == [1.0, 1.0]
+    assert day1["feat_is_fr"].to_list() == [0.0, 0.0]
+
+    # Day 2 (FR) must not dilute horse 100's gallop rate on Day 3 (SE).
+    day2_h100 = feats.filter((pl.col("race_date") == "2025-10-20") & (pl.col("horse_id") == 100))
+    day3_h100 = feats.filter((pl.col("race_date") == "2025-11-15") & (pl.col("horse_id") == 100))
+    assert day3_h100["feat_horse_gallop_rate"][0] == pytest.approx(
+        day2_h100["feat_horse_gallop_rate"][0]
+    )
+    # Track-post win rate updates strictly after prior days (post 2 lost on day 1).
+    assert day3_h100["feat_track_post_win_rate"][0] < day1["feat_track_post_win_rate"][0]
