@@ -20,6 +20,11 @@ from src.models import (
     chronological_split,
     compare_models,
 )
+from src.systems import (
+    OptimizationStrategy,
+    backtest_system_builder,
+    get_game_type_config,
+)
 
 app = typer.Typer(
     name="trottingmind",
@@ -198,6 +203,85 @@ def run_baseline_backtest(
             f"| topp-1: {top1:5.1f}% | topp-3: {top3:5.1f}% "
             f"| log-loss: {m.race_log_loss:.3f} | Brier: {m.brier_score:.4f} "
             f"| ECE: {m.expected_calibration_error:.4f}"
+        )
+
+
+@app.command("system-backtest")
+def run_system_backtest(
+    game_type: Annotated[
+        str,
+        typer.Option("--game-type", help="Spelform att utvärdera (t.ex. V75, V85, V86, V64)."),
+    ],
+    max_stake: Annotated[
+        float,
+        typer.Option("--max-stake", help="Maximal insats i SEK per omgång."),
+    ],
+    train_end: Annotated[
+        str,
+        typer.Option("--train-end", help="Sista träningsdatum (YYYY-MM-DD)."),
+    ],
+    eval_end: Annotated[
+        str,
+        typer.Option("--eval-end", help="Sista utvärderingsdatum (YYYY-MM-DD)."),
+    ],
+    strategy: Annotated[
+        str,
+        typer.Option("--strategy", help="Optimeringsstrategi: exact eller greedy."),
+    ] = "exact",
+    data_dir: Annotated[
+        Path,
+        typer.Option("--data-dir", help="Rotmapp för bearbetad Parquet-data."),
+    ] = Path("data"),
+) -> None:
+    """Utvärdera systembyggaren (alla rätt mot insats) på historisk Parquet-data."""
+    if strategy not in ("exact", "greedy"):
+        typer.echo("Ogiltig strategi. Välj 'exact' eller 'greedy'.")
+        raise typer.Exit(code=1)
+    typed_strategy: OptimizationStrategy = "exact" if strategy == "exact" else "greedy"
+
+    game_config = get_game_type_config(game_type)
+    store = RaceDataStore(data_dir / "processed")
+    starts = store.load_starts()
+    if starts.height == 0:
+        typer.echo("Ingen lokal data hittades. Kör 'trottingmind ingest history' först.")
+        raise typer.Exit(code=1)
+
+    split = chronological_split(
+        starts,
+        SplitConfig(
+            train_end_date=date.fromisoformat(train_end),
+            val_end_date=date.fromisoformat(eval_end),
+        ),
+    )
+
+    models: list[RaceRankingModel] = [
+        MarketOddsBaseline(),
+        BetDistributionBaseline(),
+        UniformBaseline(),
+    ]
+    ranking_results = compare_models(models, split.train, split.validation)
+
+    typer.echo(
+        f"System-backtest {game_config.name} (max insats {max_stake:.0f} kr, "
+        f"strategi: {typed_strategy}):"
+    )
+    for res in ranking_results:
+        sys_metrics = backtest_system_builder(
+            res.predictions,
+            game_config,
+            max_stake_sek=max_stake,
+            strategy=typed_strategy,
+        )
+        if sys_metrics.num_games == 0:
+            typer.echo(f"  {res.model_name:<18} | 0 kompletta {game_config.name}-omgångar")
+            continue
+        typer.echo(
+            f"  {res.model_name:<18} | omgångar: {sys_metrics.num_games:3d} "
+            f"| alla rätt: {sys_metrics.full_ticket_hits}/{sys_metrics.num_games} "
+            f"({sys_metrics.full_ticket_hit_rate * 100:5.1f}%) "
+            f"| förväntad: {sys_metrics.avg_expected_hit_prob * 100:5.1f}% "
+            f"| snitt rätt: {sys_metrics.avg_legs_correct:.2f}/{game_config.num_legs} "
+            f"| snittinsats: {sys_metrics.avg_stake_sek:.1f} kr"
         )
 
 
