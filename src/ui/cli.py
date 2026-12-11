@@ -27,6 +27,7 @@ from src.models import (
 )
 from src.systems import (
     OptimizationStrategy,
+    attach_race_order_metadata,
     backtest_system_builder,
     get_game_type_config,
 )
@@ -262,6 +263,7 @@ def run_system_backtest(
     if starts.height == 0:
         typer.echo("Ingen lokal data hittades. Kör 'trottingmind ingest history' först.")
         raise typer.Exit(code=1)
+    starts = attach_race_order_metadata(starts, store.load_races())
 
     split = chronological_split(
         starts,

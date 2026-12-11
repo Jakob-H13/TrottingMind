@@ -36,6 +36,7 @@ from src.models import (
 from src.systems import (
     GAME_TYPE_CONFIGS,
     OptimizationStrategy,
+    attach_race_order_metadata,
     backtest_system_builder,
     extract_winners_by_race,
     get_game_type_config,
@@ -473,6 +474,7 @@ def _predict_for_systems(
     model = _instantiate_model(model_name)
     if model_name not in ML_MODEL_NAMES:
         pool_starts = all_starts.filter(pl.col("game_type") == game_type)
+        pool_starts = attach_race_order_metadata(pool_starts, all_races)
         return model.fit(pool_starts).predict_proba(pool_starts)
 
     assert train_end is not None
@@ -497,7 +499,8 @@ def _predict_upcoming_game(
 ) -> pl.DataFrame:
     model = _instantiate_model(model_name)
     if model_name not in ML_MODEL_NAMES:
-        return model.fit(upcoming_starts).predict_proba(upcoming_starts)
+        enriched = attach_race_order_metadata(upcoming_starts, upcoming_races)
+        return model.fit(enriched).predict_proba(enriched)
 
     hist_starts = store.load_starts()
     hist_races = store.load_races()

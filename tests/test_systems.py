@@ -9,6 +9,7 @@ from src.systems import (
     GameTypeConfig,
     HorseCandidate,
     LegDistribution,
+    attach_race_order_metadata,
     backtest_system_builder,
     get_game_type_config,
     legs_from_predictions,
@@ -226,3 +227,37 @@ def test_legs_from_predictions_orders_numerically_and_respects_leg_number() -> N
         "2026-11-25_6_8",
     ]
     assert [leg.leg_number for leg in v86_legs] == [1, 2, 3]
+
+
+def test_attach_race_order_metadata_orders_multitrack_v86_without_leg_number() -> None:
+    starts = pl.DataFrame(
+        {
+            "race_id": ["2026-12-09_5_7", "2026-12-09_7_6", "2026-12-09_5_8", "2026-12-09_7_7"],
+            "leg_number": pl.Series([None, None, None, None], dtype=pl.Int64()),
+            "start_number": [1, 1, 1, 1],
+            "predicted_prob": [0.5, 0.5, 0.5, 0.5],
+        }
+    )
+    races = pl.DataFrame(
+        {
+            "race_id": ["2026-12-09_5_7", "2026-12-09_7_6", "2026-12-09_5_8", "2026-12-09_7_7"],
+            "leg_number": pl.Series([None, None, None, None], dtype=pl.Int64()),
+            "race_number": [7, 6, 8, 7],
+            "scheduled_start_time": [
+                "2026-12-09T20:41:00",
+                "2026-12-09T20:30:00",
+                "2026-12-09T21:03:00",
+                "2026-12-09T20:52:00",
+            ],
+        }
+    )
+
+    enriched = attach_race_order_metadata(starts, races)
+    legs = legs_from_predictions(enriched)
+    assert [leg.race_id for leg in legs] == [
+        "2026-12-09_7_6",
+        "2026-12-09_5_7",
+        "2026-12-09_7_7",
+        "2026-12-09_5_8",
+    ]
+    assert [leg.leg_number for leg in legs] == [1, 2, 3, 4]

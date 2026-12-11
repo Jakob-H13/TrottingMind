@@ -19,6 +19,7 @@ from src.systems.types import (
     HorseCandidate,
     LegDistribution,
     LegSelection,
+    attach_race_order_metadata,
     legs_from_predictions,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
     "LegSelection",
     "OptimizationStrategy",
     "SystemBacktestMetrics",
+    "attach_race_order_metadata",
     "backtest_system_builder",
     "evaluate_system_on_game",
     "extract_winners_by_race",
