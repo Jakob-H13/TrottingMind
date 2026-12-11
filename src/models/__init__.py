@@ -10,8 +10,9 @@ from src.models.backtest import (
 )
 from src.models.base import RaceRankingModel, normalize_race_probabilities
 from src.models.baselines import BetDistributionBaseline, MarketOddsBaseline, UniformBaseline
-from src.models.conditional_logit import ConditionalLogitModel
-from src.models.lgbm_ranker import LightGBMRankingModel
+from src.models.benter import BenterRankingModel
+from src.models.calibration import SegmentedTemperatureCalibrator
+from src.models.fundamental import FundamentalRankingModel
 from src.models.metrics import RankingMetrics, evaluate_predictions
 from src.models.registry import (
     BASELINE_MODEL_NAMES,
@@ -21,24 +22,32 @@ from src.models.registry import (
     create_ranking_model,
     create_ranking_models,
 )
-from src.models.time_handicap import TimeHandicapModel, TimeModelConfig
+from src.models.submodels import (
+    SUBMODEL_FEATURES,
+    AuxiliarySubmodelSuite,
+    ExpectedSpeedSubmodel,
+    GallopRiskSubmodel,
+)
 
 __all__ = [
     "BASELINE_MODEL_NAMES",
     "ML_MODEL_NAMES",
     "MODEL_NAMES",
     "PRE_DEADLINE_MODEL_NAMES",
+    "SUBMODEL_FEATURES",
+    "AuxiliarySubmodelSuite",
     "BacktestResult",
+    "BenterRankingModel",
     "BetDistributionBaseline",
     "ChronologicalSplit",
-    "ConditionalLogitModel",
-    "LightGBMRankingModel",
+    "ExpectedSpeedSubmodel",
+    "FundamentalRankingModel",
+    "GallopRiskSubmodel",
     "MarketOddsBaseline",
     "RaceRankingModel",
     "RankingMetrics",
+    "SegmentedTemperatureCalibrator",
     "SplitConfig",
-    "TimeHandicapModel",
-    "TimeModelConfig",
     "UniformBaseline",
     "chronological_split",
     "compare_models",

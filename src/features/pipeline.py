@@ -20,6 +20,14 @@ from typing import Literal
 import numpy as np
 import polars as pl
 
+from src.features.ratings import (
+    RATING_FEATURES,
+    VOLTE_TO_AUTO_SECONDS,
+    RatingConfig,
+    add_strength_ratings,
+    distance_to_2140_offset,
+)
+
 MarketInfo = Literal["all", "bet_distribution", "none"]
 
 # Win-odds features. Historical rows hold *closing* odds; long before post time the
@@ -120,6 +128,12 @@ RELATIVE_BASES: tuple[str, ...] = (
     "feat_horse_avg_finish_pct",
     "feat_horse_avg_log_implied",
     "feat_days_since_last_race",
+    "feat_horse_time_rating",
+    "feat_driver_time_rating",
+    "feat_trainer_time_rating",
+    "feat_horse_elo_rating",
+    "feat_driver_elo_rating",
+    "feat_trainer_elo_rating",
 )
 RELATIVE_FEATURES: tuple[str, ...] = tuple(f"{name}_rel" for name in RELATIVE_BASES)
 TIME_MODEL_FEATURES: tuple[str, ...] = (
@@ -139,13 +153,14 @@ _NON_MARKET_FEATURES: tuple[str, ...] = (
     *CARD_FEATURES,
     *STATISTICS_FEATURES,
     *HISTORY_FEATURES,
+    *RATING_FEATURES,
+    *TIME_MODEL_FEATURES,
 )
 FEATURE_COLUMNS: tuple[str, ...] = (
     *ODDS_FEATURES,
     *PRE_DEADLINE_CROWD_FEATURES,
     *_NON_MARKET_FEATURES,
     *RELATIVE_FEATURES,
-    *TIME_MODEL_FEATURES,
 )
 
 
@@ -264,24 +279,6 @@ _RACE_JOIN_COLUMNS: tuple[str, ...] = (
 _MAX_VALID_FINISH_ORDER = 30
 _MIN_KM_TIME_SECONDS = 55.0
 _MAX_KM_TIME_SECONDS = 200.0
-VOLTE_TO_AUTO_SECONDS = -0.6
-
-
-def distance_to_2140_offset(distance_m: float) -> float:
-    """Seconds added to a km-time at ``distance_m`` to convert it to a 2140m equivalent.
-
-    Uses standard Swedish trotting conversions (1640 = 2140 - 1.5, 2640 = 2140 + 1.0,
-    3140 = 2640 + 0.5) with piecewise linear interpolation between anchor distances.
-    """
-    if distance_m <= 1640.0:
-        return 1.5
-    if distance_m <= 2140.0:
-        return 1.5 * (2140.0 - distance_m) / 500.0
-    if distance_m <= 2640.0:
-        return -1.0 * (distance_m - 2140.0) / 500.0
-    if distance_m <= 3140.0:
-        return -1.0 - 0.5 * (distance_m - 2640.0) / 500.0
-    return -1.5
 
 
 def handicap_penalty_per_20m(race_distance_m: float) -> float:
@@ -332,6 +329,7 @@ def build_features(
 
     df = _add_prerace_features(df, cfg)
     df = _add_historical_features(df, cfg)
+    df = add_strength_ratings(df, RatingConfig())
     df = _add_relative_features(df)
     return df.drop([*placeholders, "_active", "_implied_prob"])
 
