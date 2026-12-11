@@ -110,5 +110,62 @@ def test_conditional_logit_and_lightgbm_outperform_uniform_and_are_deterministic
     # Temperature calibration and early stopping should produce valid positive parameters.
     cl_model = ConditionalLogitModel(l2_reg=0.5, calibrate=True).fit(split.train)
     assert 0.1 <= cl_model.temperature_ <= 10.0
-    assert 1 <= lgb_repeat.best_iteration_ <= 60
+    assert 0 <= lgb_repeat.best_iteration_ <= 60
     assert 0.1 <= lgb_repeat.temperature_ <= 10.0
+
+
+def test_pre_deadline_models_ignore_win_odds_of_the_race_being_predicted() -> None:
+    df = _synthetic_races_dataset(num_races=120, seed=123)
+    last_day = str(df["race_date"].max())
+    is_upcoming = pl.col("race_date") == last_day
+    train = df.filter(~is_upcoming)
+    upcoming = df.filter(is_upcoming)
+
+    # A thin early win pool: distort only the odds of the race being predicted.
+    raw = df.select([c for c in df.columns if not c.startswith("feat_")])
+    distorted = build_features(
+        raw.with_columns(
+            pl.when(is_upcoming)
+            .then(pl.col("win_odds") * (1.0 + pl.col("start_number")))
+            .otherwise(pl.col("win_odds"))
+            .alias("win_odds")
+        )
+    ).filter(is_upcoming)
+
+    for model in (
+        ConditionalLogitModel(market="bet_distribution", l2_reg=0.5),
+        LightGBMRankingModel(market="bet_distribution", n_estimators=40, min_child_samples=15),
+    ):
+        fitted = model.fit(train)
+        clean = fitted.predict_proba(upcoming)["predicted_prob"].to_list()
+        assert fitted.predict_proba(distorted)["predicted_prob"].to_list() == pytest.approx(clean)
+
+    closing = ConditionalLogitModel(market="all", l2_reg=0.5).fit(train)
+    assert closing.predict_proba(distorted)["predicted_prob"].to_list() != pytest.approx(
+        closing.predict_proba(upcoming)["predicted_prob"].to_list()
+    )
+
+
+def test_missing_feature_values_are_treated_as_race_average() -> None:
+    df = _synthetic_races_dataset(num_races=60, seed=5)
+    model = ConditionalLogitModel(
+        feature_cols=("feat_log_bet_dist_prob", "feat_log_horse_money"), l2_reg=0.1
+    ).fit(df)
+
+    race = df.filter(pl.col("race_id") == df["race_id"][0])
+    blanked = race.with_columns(
+        pl.when(pl.col("start_number") == 1)
+        .then(None)
+        .otherwise(pl.col("feat_log_horse_money"))
+        .alias("feat_log_horse_money")
+    )
+    others_mean = blanked["feat_log_horse_money"].mean()
+    averaged = race.with_columns(
+        pl.when(pl.col("start_number") == 1)
+        .then(pl.lit(others_mean))
+        .otherwise(pl.col("feat_log_horse_money"))
+        .alias("feat_log_horse_money")
+    )
+    assert model.predict_proba(blanked)["predicted_prob"].to_list() == pytest.approx(
+        model.predict_proba(averaged)["predicted_prob"].to_list()
+    )

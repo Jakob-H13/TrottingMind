@@ -9,6 +9,7 @@ from src.data.ingest import (
     fetch_upcoming_game_snapshot,
     ingest_date_range,
     list_games_for_date,
+    rebuild_from_cache,
 )
 from src.data.storage import RaceDataStore
 
@@ -23,4 +24,5 @@ __all__ = [
     "fetch_upcoming_game_snapshot",
     "ingest_date_range",
     "list_games_for_date",
+    "rebuild_from_cache",
 ]

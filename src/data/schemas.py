@@ -91,6 +91,69 @@ class HorseRecord(AtgBaseModel):
     time: KmTime | None = None
 
 
+class PeriodStatistics(AtgBaseModel):
+    """Pre-race starts, placings, and earnings for one year or a whole career.
+
+    ATG reports ``earnings`` in öre; use :meth:`earnings_sek` for SEK.
+    """
+
+    starts: int | None = None
+    earnings: int | None = None
+    placement: dict[str, int] = Field(default_factory=dict)
+    records: list[HorseRecord] = Field(default_factory=list)
+
+    def placed(self, position: int) -> int | None:
+        """Return the number of finishes in ``position`` (1, 2, or 3) when reported."""
+        return self.placement.get(str(position))
+
+    def earnings_sek(self) -> int | None:
+        return None if self.earnings is None else self.earnings // 100
+
+    def best_record_seconds(
+        self,
+        *,
+        start_method: str | None = None,
+        distance: str | None = None,
+    ) -> float | None:
+        """Return the fastest record matching the optional start method and distance class."""
+        times = [
+            seconds
+            for record in self.records
+            if (start_method is None or record.start_method == start_method)
+            and (distance is None or record.distance == distance)
+            and record.time is not None
+            and (seconds := record.time.to_seconds()) is not None
+        ]
+        return min(times) if times else None
+
+
+class LastFiveStarts(AtgBaseModel):
+    """Market summary of a horse's five most recent starts."""
+
+    average_odds: int | None = Field(default=None, alias="averageOdds")
+
+
+class HorseStatistics(AtgBaseModel):
+    """Career and per-year statistics reported for a horse before the race."""
+
+    years: dict[str, PeriodStatistics] = Field(default_factory=dict)
+    life: PeriodStatistics | None = None
+    last_five_starts: LastFiveStarts | None = Field(default=None, alias="lastFiveStarts")
+
+
+class PersonStatistics(AtgBaseModel):
+    """Per-year statistics reported for a driver or trainer before the race."""
+
+    years: dict[str, PeriodStatistics] = Field(default_factory=dict)
+
+
+class HomeTrack(AtgBaseModel):
+    """Home track of a horse, driver, or trainer."""
+
+    id: int | None = None
+    name: str | None = None
+
+
 class ShoeDetail(AtgBaseModel):
     """Front or back shoe configuration for a horse."""
 
@@ -131,6 +194,8 @@ class PersonInfo(AtgBaseModel):
     last_name: str | None = Field(default=None, alias="lastName")
     short_name: str | None = Field(default=None, alias="shortName")
     license: str | None = None
+    home_track: HomeTrack | None = Field(default=None, alias="homeTrack")
+    statistics: PersonStatistics | None = None
 
     @property
     def full_name(self) -> str | None:
@@ -151,6 +216,8 @@ class HorseInfo(AtgBaseModel):
     trainer: PersonInfo | None = None
     shoes: HorseShoes | None = None
     sulky: HorseSulky | None = None
+    home_track: HomeTrack | None = Field(default=None, alias="homeTrack")
+    statistics: HorseStatistics | None = None
 
 
 class StartResult(AtgBaseModel):

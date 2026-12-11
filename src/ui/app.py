@@ -10,6 +10,7 @@ from pathlib import Path
 
 import polars as pl
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from src.data import (
     AtgApiClient,
@@ -22,36 +23,41 @@ from src.data import (
 )
 from src.features import FeatureConfig, build_features
 from src.models import (
-    BetDistributionBaseline,
-    ConditionalLogitModel,
-    LightGBMRankingModel,
+    ML_MODEL_NAMES,
+    MODEL_NAMES,
+    PRE_DEADLINE_MODEL_NAMES,
     MarketOddsBaseline,
-    RaceRankingModel,
     SplitConfig,
-    UniformBaseline,
     chronological_split,
     compare_models,
+    create_ranking_model,
+    create_ranking_models,
 )
 from src.systems import (
+    DEFAULT_MAX_COUPONS,
     GAME_TYPE_CONFIGS,
+    OPTIMIZATION_STRATEGIES,
+    BettingSystem,
+    MultiCouponSystem,
     OptimizationStrategy,
     attach_race_order_metadata,
     backtest_system_builder,
+    build_system,
+    evaluate_system_on_game,
     extract_winners_by_race,
     get_game_type_config,
     legs_from_predictions,
-    optimize_system_exact,
-    optimize_system_greedy,
 )
 from src.ui.ingest_runner import BackgroundIngestManager
 
-MODEL_OPTIONS: tuple[str, ...] = (
-    "market_odds",
-    "bet_distribution",
-    "conditional_logit",
-    "lightgbm",
-)
-ML_MODEL_NAMES: frozenset[str] = frozenset({"conditional_logit", "lightgbm"})
+MODEL_OPTIONS: tuple[str, ...] = tuple(name for name in MODEL_NAMES if name != "uniform")
+# Before a pool game's deadline the win pool is too thin for closing-odds models.
+UPCOMING_MODEL_OPTIONS: tuple[str, ...] = (*PRE_DEADLINE_MODEL_NAMES, "market_odds")
+STRATEGY_LABELS: dict[OptimizationStrategy, str] = {
+    "multi_coupon": "Flera kuponger (högst chans)",
+    "exact": "En kupong (exakt optimum)",
+    "greedy": "En kupong (girig)",
+}
 
 
 def main() -> None:
@@ -212,6 +218,10 @@ def _render_backtest_tab(store: RaceDataStore) -> None:
     )
 
     include_ml = st.checkbox("Inkludera Conditional Logit & LightGBM", value=True)
+    st.caption(
+        "Modeller med suffixet `_closing_odds` använder slutodds, som inte finns när ett "
+        "system läggs i förväg. Övriga ML-modeller använder streckfördelningen."
+    )
 
     if st.button("Kör backtest", type="primary"):
         with st.spinner("Beräknar läckagefria features och utvärderar modeller..."):
@@ -228,15 +238,9 @@ def _render_backtest_tab(store: RaceDataStore) -> None:
                 featured,
                 SplitConfig(train_end_date=train_end, val_end_date=eval_end),
             )
-            models: list[RaceRankingModel] = [
-                MarketOddsBaseline(),
-                BetDistributionBaseline(),
-                UniformBaseline(),
-            ]
-            if include_ml:
-                models.extend([ConditionalLogitModel(), LightGBMRankingModel(random_state=42)])
-
-            results = compare_models(models, split.train, split.validation)
+            results = compare_models(
+                create_ranking_models(include_ml=include_ml), split.train, split.validation
+            )
 
         rows = [
             {
@@ -266,14 +270,13 @@ def _render_systems_tab(store: RaceDataStore) -> None:
     game_options = sorted(GAME_TYPE_CONFIGS.keys())
     default_game_idx = game_options.index("V75") if "V75" in game_options else 0
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     game_type = c1.selectbox("Spelform", options=game_options, index=default_game_idx)
     model_name = c2.selectbox("Modell", options=list(MODEL_OPTIONS), index=0)
     max_stake = c3.number_input(
         "Maxinsats (kr)", min_value=1.0, max_value=50000.0, value=200.0, step=25.0
     )
-    strategy_choice = c4.selectbox("Strategi", options=["exact", "greedy"], index=0)
-    strategy: OptimizationStrategy = "exact" if strategy_choice == "exact" else "greedy"
+    strategy, max_coupons = _strategy_inputs(c4, c5, key_prefix="systems")
 
     game_config = get_game_type_config(str(game_type))
     pool_starts = starts.filter(pl.col("game_type") == game_config.name)
@@ -313,6 +316,7 @@ def _render_systems_tab(store: RaceDataStore) -> None:
         game_config,
         max_stake_sek=float(max_stake),
         strategy=strategy,
+        max_coupons=max_coupons,
     )
 
     m1, m2, m3, m4 = st.columns(4)
@@ -346,56 +350,19 @@ def _render_systems_tab(store: RaceDataStore) -> None:
         game_preds = preds.filter(pl.col("game_id") == selected_game)
         legs = legs_from_predictions(game_preds)
         if len(legs) == game_config.num_legs:
-            system = (
-                optimize_system_exact(
-                    legs, game_config, max_stake_sek=float(max_stake), game_id=str(selected_game)
-                )
-                if strategy == "exact"
-                else optimize_system_greedy(
-                    legs, game_config, max_stake_sek=float(max_stake), game_id=str(selected_game)
-                )
+            system = build_system(
+                legs,
+                game_config,
+                max_stake_sek=float(max_stake),
+                strategy=strategy,
+                max_coupons=max_coupons,
+                game_id=str(selected_game),
             )
-            winners_by_race = extract_winners_by_race(game_preds)
-            winner_names = _winner_labels_by_race(game_preds)
-            hits = sum(
-                1
-                for leg in system.legs
-                if any(n in winners_by_race.get(leg.race_id, set()) for n in leg.start_numbers)
+            _render_system(
+                system,
+                winners_by_race=extract_winners_by_race(game_preds),
+                winner_names=_winner_labels_by_race(game_preds),
             )
-            has_results = any(bool(winners_by_race.get(leg.race_id)) for leg in system.legs)
-            result_suffix = f", utfall: {hits}/{game_config.num_legs} rätt" if has_results else ""
-            st.write(
-                f"**{system.num_rows} rader — {system.stake_sek:.2f} kr** "
-                f"(förväntad chans till alla rätt: {system.expected_hit_prob * 100:.1f}%, "
-                f"spikar: {system.num_bankers}{result_suffix})"
-            )
-            leg_rows = []
-            for leg in system.legs:
-                race_winners = winners_by_race.get(leg.race_id, set())
-                selected_labels = ", ".join(
-                    f"{c.start_number} {c.horse_name}" if c.horse_name else str(c.start_number)
-                    for c in leg.selected
-                )
-                if race_winners:
-                    is_hit = any(n in race_winners for n in leg.start_numbers)
-                    status = "Träff" if is_hit else "Miss"
-                    winner_text = winner_names.get(
-                        leg.race_id, ", ".join(str(w) for w in sorted(race_winners))
-                    )
-                else:
-                    status = "-"
-                    winner_text = "-"
-                leg_rows.append(
-                    {
-                        "Avd": leg.leg_number,
-                        "Antal hästar": leg.num_selected,
-                        "Valda hästar": selected_labels,
-                        "Avdelningschans (%)": round(leg.leg_hit_prob * 100.0, 1),
-                        "Vinnare": winner_text,
-                        "Utfall": status,
-                    }
-                )
-            st.dataframe(pl.DataFrame(leg_rows), use_container_width=True)
 
 
 def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
@@ -434,7 +401,9 @@ def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
     selected_info = next(g for g in games if g.game_id == selected_id)
 
     u1, u2, u3 = st.columns(3)
-    model_name = u1.selectbox("Modell", options=list(MODEL_OPTIONS), index=0, key="upcoming_model")
+    model_name = u1.selectbox(
+        "Modell", options=list(UPCOMING_MODEL_OPTIONS), index=0, key="upcoming_model"
+    )
     max_stake = u2.number_input(
         "Maxinsats (kr)",
         min_value=1.0,
@@ -443,10 +412,12 @@ def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
         step=25.0,
         key="upcoming_max_stake",
     )
-    strategy_choice = u3.selectbox(
-        "Strategi", options=["exact", "greedy"], index=0, key="upcoming_strategy"
+    u4, u5 = st.columns(2)
+    strategy, max_coupons = _strategy_inputs(u3, u4, key_prefix="upcoming")
+    u5.caption(
+        "Vinnaroddsen är opålitliga långt före start. ML-modellerna här bygger därför på "
+        "streckfördelningen. Hämta snapshot så nära spelstopp som möjligt."
     )
-    strategy: OptimizationStrategy = "exact" if strategy_choice == "exact" else "greedy"
 
     if st.button("Hämta live-snapshot & bygg system", type="primary", key="upcoming_build"):
         cache = RawJsonCache(data_dir / "raw")
@@ -480,23 +451,77 @@ def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
             )
             return
 
-        system = (
-            optimize_system_exact(
-                legs, game_config, max_stake_sek=float(max_stake), game_id=selected_info.game_id
-            )
-            if strategy == "exact"
-            else optimize_system_greedy(
-                legs, game_config, max_stake_sek=float(max_stake), game_id=selected_info.game_id
-            )
+        system = build_system(
+            legs,
+            game_config,
+            max_stake_sek=float(max_stake),
+            strategy=strategy,
+            max_coupons=max_coupons,
+            game_id=selected_info.game_id,
         )
         st.success(f"Snapshot sparad: `{snapshot_path}`")
-        st.write(
-            f"**{system.num_rows} rader — {system.stake_sek:.2f} kr** "
-            f"(förväntad chans till alla rätt: {system.expected_hit_prob * 100:.1f}%, "
-            f"spikar: {system.num_bankers})"
+        _render_system(system)
+
+
+def _strategy_inputs(
+    strategy_col: DeltaGenerator,
+    coupons_col: DeltaGenerator,
+    *,
+    key_prefix: str,
+) -> tuple[OptimizationStrategy, int]:
+    """Render the strategy picker and, for multi-coupon systems, the coupon limit."""
+    strategy: OptimizationStrategy = strategy_col.selectbox(
+        "Strategi",
+        options=list(OPTIMIZATION_STRATEGIES),
+        index=0,
+        format_func=lambda s: STRATEGY_LABELS[s],
+        key=f"{key_prefix}_strategy",
+    )
+    max_coupons = DEFAULT_MAX_COUPONS
+    if strategy == "multi_coupon":
+        max_coupons = int(
+            coupons_col.number_input(
+                "Max antal kuponger",
+                min_value=1,
+                max_value=100,
+                value=DEFAULT_MAX_COUPONS,
+                key=f"{key_prefix}_max_coupons",
+            )
         )
-        leg_rows = [
-            {
+    return strategy, max_coupons
+
+
+def _render_system(
+    system: BettingSystem | MultiCouponSystem,
+    *,
+    winners_by_race: dict[str, set[int]] | None = None,
+    winner_names: dict[str, str] | None = None,
+) -> None:
+    """Show a constructed system coupon by coupon, with outcomes when results exist."""
+    coupons = system.coupons if isinstance(system, MultiCouponSystem) else (system,)
+    num_legs = len(coupons[0].legs)
+    winners = winners_by_race or {}
+    has_results = any(bool(winners.get(leg.race_id)) for leg in coupons[0].legs)
+    result_suffix = ""
+    if has_results:
+        outcome = evaluate_system_on_game(system, winners)
+        result_suffix = f", utfall: {outcome.legs_correct}/{num_legs} rätt"
+    coupon_suffix = f", kuponger: {len(coupons)}" if len(coupons) > 1 else ""
+    st.write(
+        f"**{system.num_rows} rader — {system.stake_sek:.2f} kr** "
+        f"(förväntad chans till alla rätt: {system.expected_hit_prob * 100:.1f}%, "
+        f"spikar: {system.num_bankers}{coupon_suffix}{result_suffix})"
+    )
+
+    for coupon_idx, coupon in enumerate(coupons, start=1):
+        if len(coupons) > 1:
+            st.markdown(
+                f"**Kupong {coupon_idx}** — {coupon.num_rows} rader, "
+                f"{coupon.stake_sek:.2f} kr, chans {coupon.expected_hit_prob * 100:.2f}%"
+            )
+        leg_rows: list[dict[str, object]] = []
+        for leg in coupon.legs:
+            row: dict[str, object] = {
                 "Avd": leg.leg_number,
                 "Antal hästar": leg.num_selected,
                 "Valda hästar": ", ".join(
@@ -505,21 +530,15 @@ def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
                 ),
                 "Avdelningschans (%)": round(leg.leg_hit_prob * 100.0, 1),
             }
-            for leg in system.legs
-        ]
+            if has_results:
+                race_winners = winners.get(leg.race_id, set())
+                is_hit = any(n in race_winners for n in leg.start_numbers)
+                row["Vinnare"] = (winner_names or {}).get(
+                    leg.race_id, ", ".join(str(w) for w in sorted(race_winners)) or "-"
+                )
+                row["Utfall"] = ("Träff" if is_hit else "Miss") if race_winners else "-"
+            leg_rows.append(row)
         st.dataframe(pl.DataFrame(leg_rows), use_container_width=True)
-
-
-def _instantiate_model(model_name: str) -> RaceRankingModel:
-    if model_name == "market_odds":
-        return MarketOddsBaseline()
-    if model_name == "bet_distribution":
-        return BetDistributionBaseline()
-    if model_name == "conditional_logit":
-        return ConditionalLogitModel()
-    if model_name == "lightgbm":
-        return LightGBMRankingModel(random_state=42)
-    raise ValueError(f"Unsupported model: {model_name}")
 
 
 def _predict_for_systems(
@@ -530,7 +549,7 @@ def _predict_for_systems(
     game_type: str,
     train_end: date | None,
 ) -> pl.DataFrame:
-    model = _instantiate_model(model_name)
+    model = create_ranking_model(model_name)
     if model_name not in ML_MODEL_NAMES:
         pool_starts = all_starts.filter(pl.col("game_type") == game_type)
         pool_starts = attach_race_order_metadata(pool_starts, all_races)
@@ -556,7 +575,7 @@ def _predict_upcoming_game(
     upcoming_races: pl.DataFrame,
     store: RaceDataStore,
 ) -> pl.DataFrame:
-    model = _instantiate_model(model_name)
+    model = create_ranking_model(model_name)
     if model_name not in ML_MODEL_NAMES:
         enriched = attach_race_order_metadata(upcoming_starts, upcoming_races)
         return model.fit(enriched).predict_proba(enriched)

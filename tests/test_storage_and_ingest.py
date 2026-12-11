@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import polars as pl
 
 from src.data.atg_client import AtgApiClient
 from src.data.cache import RawJsonCache
@@ -14,8 +15,10 @@ from src.data.ingest import (
     fetch_upcoming_game_snapshot,
     ingest_date_range,
     list_games_for_date,
+    rebuild_from_cache,
 )
-from src.data.storage import RaceDataStore
+from src.data.schemas import RaceData
+from src.data.storage import RaceDataStore, flatten_race_to_frames
 
 
 def _sample_race(
@@ -300,3 +303,122 @@ def test_store_concurrent_reads_and_upserts(tmp_path: Path) -> None:
 
     assert not errors
     assert reader_store.load_races().height == 19
+
+
+def test_unplaced_starters_in_finished_race_are_labelled_as_losers() -> None:
+    payload = _sample_race("2025-11-15_14_1", 1)
+    # ATG lists no placing for a disqualified starter, only its closing odds.
+    payload["starts"].append(
+        {
+            "number": 3,
+            "distance": 2140,
+            "horse": {"id": 103, "name": "Gamma", "age": 6},
+            "result": {"disqualified": True, "finalOdds": 2.2},
+        }
+    )
+    payload["starts"].append(
+        {"number": 4, "distance": 2140, "scratched": True, "horse": {"id": 104, "name": "Delta"}}
+    )
+    _, starts = flatten_race_to_frames(RaceData.model_validate(payload))
+    assert starts.sort("start_number")["is_winner"].to_list() == [True, False, False, None]
+
+    upcoming = _sample_race("2025-11-16_14_1", 1)
+    for start in upcoming["starts"]:
+        start.pop("result")
+    _, upcoming_starts = flatten_race_to_frames(RaceData.model_validate(upcoming))
+    assert upcoming_starts["is_winner"].to_list() == [None, None]
+
+
+def test_flatten_extracts_prerace_statistics_for_the_race_year() -> None:
+    payload = _sample_race("2025-11-15_14_1", 1)
+    payload["starts"][0]["horse"]["homeTrack"] = {"id": 14, "name": "Eskilstuna"}
+    payload["starts"][0]["horse"]["statistics"] = {
+        "years": {
+            "2024": {"starts": 10, "earnings": 5_000_000, "placement": {"1": 2, "2": 1, "3": 0}},
+            "2025": {"starts": 4, "earnings": 12_345_600, "placement": {"1": 3, "2": 0, "3": 1}},
+        },
+        "life": {
+            "starts": 20,
+            "earnings": 30_000_000,
+            "placement": {"1": 6, "2": 2, "3": 2},
+            "records": [
+                {
+                    "startMethod": "auto",
+                    "distance": "medium",
+                    "time": {"minutes": 1, "seconds": 13, "tenths": 0},
+                },
+                {
+                    "startMethod": "auto",
+                    "distance": "medium",
+                    "time": {"minutes": 1, "seconds": 12, "tenths": 4},
+                },
+                {
+                    "startMethod": "volte",
+                    "distance": "long",
+                    "time": {"minutes": 1, "seconds": 15, "tenths": 1},
+                },
+            ],
+        },
+        "lastFiveStarts": {"averageOdds": 1114},
+    }
+    payload["starts"][0]["driver"]["statistics"] = {
+        "years": {"2025": {"starts": 900, "earnings": 100, "placement": {"1": 120}}}
+    }
+
+    _, starts = flatten_race_to_frames(RaceData.model_validate(payload))
+    row = starts.filter(pl.col("start_number") == 1).to_dicts()[0]
+
+    assert (row["horse_life_starts"], row["horse_life_wins"]) == (20, 6)
+    assert row["horse_life_earnings_sek"] == 300_000  # ATG reports öre
+    assert (row["horse_year_starts"], row["horse_year_wins"]) == (4, 3)
+    assert (row["horse_prev_year_starts"], row["horse_prev_year_wins"]) == (10, 2)
+    assert row["horse_last5_avg_odds"] == 11.14
+    assert row["horse_record_auto_medium_seconds"] == 72.4
+    assert row["horse_record_volte_long_seconds"] == 75.1
+    assert row["horse_record_auto_short_seconds"] is None
+    assert row["horse_home_track_id"] == 14
+    assert (row["driver_year_starts"], row["driver_year_wins"]) == (900, 120)
+    assert row["driver_prev_year_starts"] is None
+
+
+def test_rebuild_from_cache_repopulates_store_without_api_calls(tmp_path: Path) -> None:
+    cache = RawJsonCache(tmp_path / "raw")
+    cache.save(
+        cache.calendar_path(date(2025, 11, 15)),
+        {
+            "date": "2025-11-15",
+            "tracks": [
+                {
+                    "id": 14,
+                    "name": "Eskilstuna",
+                    "sport": "trot",
+                    "races": [
+                        {"id": "2025-11-15_14_1", "number": 1},
+                        {"id": "2025-11-15_14_2", "number": 2},
+                        {"id": "2025-11-15_14_3", "number": 3},
+                    ],
+                }
+            ],
+            "games": {
+                "V85": [{"id": "V85_2025-11-15_14_3", "tracks": [14], "races": ["2025-11-15_14_3"]}]
+            },
+        },
+    )
+    cache.save(
+        cache.game_path("V85_2025-11-15_14_3"),
+        {
+            "id": "V85_2025-11-15_14_3",
+            "type": "V85",
+            "races": [_sample_race("2025-11-15_14_3", 3, with_v85=True)],
+        },
+    )
+    cache.save(cache.race_path("2025-11-15_14_1"), _sample_race("2025-11-15_14_1", 1))
+    # Race 2 is deliberately missing from the cache and must be skipped, not fetched.
+
+    store = RaceDataStore(tmp_path / "processed")
+    summary = rebuild_from_cache(cache=cache, store=store)
+
+    assert (summary.races_ingested, summary.starts_ingested) == (2, 4)
+    races = store.load_races().sort("race_id")
+    assert races["race_id"].to_list() == ["2025-11-15_14_1", "2025-11-15_14_3"]
+    assert races["game_type"].to_list() == [None, "V85"]

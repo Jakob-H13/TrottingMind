@@ -5,7 +5,8 @@ from __future__ import annotations
 import polars as pl
 import pytest
 
-from src.features import FEATURE_COLUMNS, FeatureConfig, build_features
+from src.features import FEATURE_COLUMNS, FeatureConfig, build_features, feature_columns
+from src.features.pipeline import ODDS_FEATURES
 
 
 def _sample_multi_day_starts() -> pl.DataFrame:
@@ -191,4 +192,76 @@ def test_build_features_falls_back_to_final_odds_when_win_odds_null() -> None:
     )
     assert with_final_only["feat_log_implied_prob"].to_list() == pytest.approx(
         with_win["feat_log_implied_prob"].to_list()
+    )
+
+
+def test_history_follows_horse_by_name_when_id_is_missing() -> None:
+    base = _sample_multi_day_starts().with_columns(pl.lit("Alpha").alias("horse_name"))
+    # Foreign race cards omit IDs; the horse must keep its history through its name.
+    without_id = base.with_columns(
+        pl.when(pl.col("race_date") == "2025-11-15")
+        .then(None)
+        .otherwise(pl.col("horse_id"))
+        .alias("horse_id"),
+        pl.when(pl.col("race_date") == "2025-11-15")
+        .then(pl.lit("ALPHA "))
+        .otherwise(pl.col("horse_name"))
+        .alias("horse_name"),
+    )
+
+    cols = ["feat_horse_prior_starts", "feat_horse_win_rate", "feat_days_since_last_race"]
+    expected = build_features(base).filter(pl.col("race_date") == "2025-11-15").select(cols)
+    actual = build_features(without_id).filter(pl.col("race_date") == "2025-11-15").select(cols)
+    assert actual.equals(expected)
+    assert actual["feat_horse_prior_starts"].to_list() == [2.0]
+
+
+def test_unknown_values_stay_null_and_relative_features_center_on_race() -> None:
+    feats = build_features(_sample_multi_day_starts())
+    day1 = feats.filter(pl.col("race_date") == "2025-10-01").sort("start_number")
+
+    # No ATG statistics and no earlier starts: unknown, not a made-up default.
+    assert day1["feat_life_win_rate"].to_list() == [None, None]
+    assert day1["feat_days_since_last_race"].to_list() == [None, None]
+    assert day1["feat_log_horse_money_rel"].sum() == pytest.approx(0.0)
+    assert day1["feat_log_horse_money_rel"][0] < 0.0 < day1["feat_log_horse_money_rel"][1]
+
+
+def test_bet_distribution_floor_keeps_zero_percent_horses_alive() -> None:
+    df = (
+        _sample_multi_day_starts()
+        .filter(pl.col("race_date") == "2025-10-01")
+        .with_columns(
+            pl.when(pl.col("start_number") == 2)
+            .then(0.0)
+            .otherwise(pl.col("bet_distribution_pct"))
+            .alias("bet_distribution_pct")
+        )
+    )
+    log_probs = build_features(df).sort("start_number")["feat_log_bet_dist_prob"]
+    assert log_probs.is_finite().all()
+    assert log_probs.exp().sum() == pytest.approx(1.0)
+
+
+def test_pre_deadline_feature_set_excludes_win_odds_inside_pool_races() -> None:
+    pre_deadline = feature_columns("bet_distribution")
+    assert not set(ODDS_FEATURES) & set(pre_deadline)
+
+    df = _sample_multi_day_starts()
+    doubled_odds = df.with_columns(
+        pl.when(pl.col("start_number") == 1)
+        .then(pl.col("win_odds") * 4.0)
+        .otherwise(pl.col("win_odds"))
+        .alias("win_odds")
+    )
+    # Every race here has a bet distribution, so same-race win odds must not matter.
+    same_race = [
+        c for c in pre_deadline if c in ("feat_log_bet_dist_prob", "feat_log_odds_prob_no_pool")
+    ] + ["feat_log_crowd_fav_ratio"]
+    day1 = pl.col("race_date") == "2025-10-01"
+    assert (
+        build_features(df)
+        .filter(day1)
+        .select(same_race)
+        .equals(build_features(doubled_odds).filter(day1).select(same_race))
     )

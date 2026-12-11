@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
+import math
+
 import polars as pl
 import pytest
 
@@ -9,13 +12,17 @@ from src.systems import (
     GameTypeConfig,
     HorseCandidate,
     LegDistribution,
+    MultiCouponSystem,
     attach_race_order_metadata,
     backtest_system_builder,
+    evaluate_system_on_game,
     get_game_type_config,
     legs_from_predictions,
     optimize_system_exact,
     optimize_system_for_target_prob,
     optimize_system_greedy,
+    optimize_system_multi_coupon,
+    top_rows_hit_prob,
 )
 
 
@@ -261,3 +268,82 @@ def test_attach_race_order_metadata_orders_multitrack_v86_without_leg_number() -
         "2026-12-09_5_8",
     ]
     assert [leg.leg_number for leg in legs] == [1, 2, 3, 4]
+
+
+def _open_legs() -> list[LegDistribution]:
+    return [
+        _make_leg("r1", 1, [0.45, 0.25, 0.15, 0.10, 0.05]),
+        _make_leg("r2", 2, [0.30, 0.25, 0.20, 0.15, 0.10]),
+        _make_leg("r3", 3, [0.55, 0.20, 0.15, 0.06, 0.04]),
+        _make_leg("r4", 4, [0.28, 0.26, 0.22, 0.14, 0.10]),
+    ]
+
+
+def _rows_of(system: MultiCouponSystem) -> list[tuple[int, ...]]:
+    coupons = system.coupons
+    return [
+        row
+        for coupon in coupons
+        for row in itertools.product(*(leg.start_numbers for leg in coupon.legs))
+    ]
+
+
+@pytest.mark.parametrize("max_coupons", [2, 5, 40])
+def test_multi_coupon_system_is_disjoint_within_budget_and_beats_single_coupon(
+    max_coupons: int,
+) -> None:
+    cfg = GameTypeConfig(name="TEST4", num_legs=4, row_price_sek=1.0, payout_tiers=(4,))
+    legs = _open_legs()
+    single = optimize_system_exact(legs, cfg, max_stake_sek=30.0)
+    multi = optimize_system_multi_coupon(legs, cfg, max_stake_sek=30.0, max_coupons=max_coupons)
+
+    rows = _rows_of(multi)
+    assert len(rows) == len(set(rows)) == multi.num_rows
+    assert multi.num_rows <= 30
+    assert len(multi.coupons) <= max_coupons
+    assert multi.expected_hit_prob > single.expected_hit_prob
+    assert multi.expected_hit_prob <= top_rows_hit_prob(legs, 30) + 1e-12
+
+    # The claimed probability must equal the summed probability of the actual rows.
+    prob_by_leg = [{c.start_number: c.predicted_prob for c in leg.candidates} for leg in legs]
+    row_prob = sum(
+        math.prod(probs[number] for probs, number in zip(prob_by_leg, row, strict=True))
+        for row in rows
+    )
+    assert multi.expected_hit_prob == pytest.approx(row_prob)
+
+
+def test_multi_coupon_reaches_top_rows_ceiling_when_coupons_are_unlimited() -> None:
+    cfg = GameTypeConfig(name="TEST4", num_legs=4, row_price_sek=1.0, payout_tiers=(4,))
+    legs = _open_legs()
+    multi = optimize_system_multi_coupon(legs, cfg, max_stake_sek=12.0, max_coupons=12)
+    assert multi.expected_hit_prob == pytest.approx(top_rows_hit_prob(legs, 12))
+
+
+def test_multi_coupon_with_one_coupon_is_the_exact_rectangular_system() -> None:
+    cfg = GameTypeConfig(name="TEST4", num_legs=4, row_price_sek=1.0, payout_tiers=(4,))
+    legs = _open_legs()
+    single = optimize_system_exact(legs, cfg, max_stake_sek=30.0)
+    multi = optimize_system_multi_coupon(legs, cfg, max_stake_sek=30.0, max_coupons=1)
+    assert multi.coupons == (single,)
+
+
+def test_multi_coupon_outcome_counts_best_coupon_and_full_hits() -> None:
+    cfg = GameTypeConfig(name="TEST4", num_legs=4, row_price_sek=1.0, payout_tiers=(4,))
+    legs = _open_legs()
+    multi = optimize_system_multi_coupon(legs, cfg, max_stake_sek=30.0, max_coupons=5)
+    rows = set(_rows_of(multi))
+
+    covered = next(iter(rows))
+    hit = evaluate_system_on_game(
+        multi, {leg.race_id: {n} for leg, n in zip(legs, covered, strict=True)}
+    )
+    assert hit.is_full_hit
+    assert hit.num_coupons == len(multi.coupons)
+
+    missed_row = next(row for row in itertools.product(range(1, 6), repeat=4) if row not in rows)
+    miss = evaluate_system_on_game(
+        multi, {leg.race_id: {n} for leg, n in zip(legs, missed_row, strict=True)}
+    )
+    assert not miss.is_full_hit
+    assert miss.legs_correct < 4
