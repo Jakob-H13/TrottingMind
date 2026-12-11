@@ -110,6 +110,25 @@ def test_first_prize_returns_none_when_missing_or_unparseable() -> None:
     assert race.first_prize_sek() is None
 
 
+def test_max_money_sek_parses_proposition_terms() -> None:
+    r1 = RaceData(
+        id="r1",
+        date="2025-11-15",
+        number=1,
+        terms=["3-åriga och äldre högst 500.000 kr."],
+    )
+    r2 = RaceData(
+        id="r2",
+        date="2025-11-15",
+        number=2,
+        terms=["3-åriga och äldre 100.001 - 350.000 kr."],
+    )
+    r3 = RaceData(id="r3", date="2025-11-15", number=3, terms=["Alla hästar."])
+    assert r1.max_money_sek() == 500_000
+    assert r2.max_money_sek() == 350_000
+    assert r3.max_money_sek() is None
+
+
 def test_win_odds_falls_back_to_final_odds_when_pools_omitted() -> None:
     race = RaceData.model_validate(
         {

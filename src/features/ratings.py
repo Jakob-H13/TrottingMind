@@ -38,7 +38,8 @@ RATING_FEATURES: tuple[str, ...] = (
 _MIN_KM_TIME_SECONDS = 55.0
 _MAX_KM_TIME_SECONDS = 200.0
 _MAX_VALID_FINISH_ORDER = 30
-_DEFAULT_KM_BASELINE = 75.0
+_DEFAULT_WARMBLOOD_KM_BASELINE = 75.0
+_DEFAULT_COLDBLOOD_KM_BASELINE = 88.0
 
 
 def distance_to_2140_offset(distance_m: float) -> float:
@@ -171,6 +172,14 @@ def add_strength_ratings(
     track_conds = (
         indexed["track_condition"].to_list() if "track_condition" in indexed.columns else [None] * n
     )
+    if "feat_is_coldblood" in indexed.columns:
+        is_coldbloods = (indexed["feat_is_coldblood"].fill_null(0.0) > 0.5).to_list()
+    elif "race_name" in indexed.columns:
+        is_coldbloods = (
+            indexed["race_name"].fill_null("").str.to_lowercase().str.contains("kallblod").to_list()
+        )
+    else:
+        is_coldbloods = [False] * n
     distances = indexed["distance"].cast(pl.Float64).fill_null(2140.0).to_list()
     km_times = indexed["km_time_seconds"].cast(pl.Float64).to_list()
     gallopeds = indexed["galloped"].fill_null(False).to_list()
@@ -196,9 +205,12 @@ def add_strength_ratings(
     driver_elo_states: dict[object, _GlickoState] = {}
     trainer_elo_states: dict[object, _GlickoState] = {}
 
-    # Online EWMA baseline of 2140m-auto converted km-time per (track_id, track_condition).
-    track_baselines: dict[tuple[object, object], float] = {}
-    global_km_baseline = _DEFAULT_KM_BASELINE
+    # Online EWMA baseline of 2140m-auto converted km-time per (track_id, track_condition, breed).
+    track_baselines: dict[tuple[object, object, bool], float] = {}
+    global_km_baselines: dict[bool, float] = {
+        False: _DEFAULT_WARMBLOOD_KM_BASELINE,
+        True: _DEFAULT_COLDBLOOD_KM_BASELINE,
+    }
 
     horse_time_obs_var = cfg.horse_time_obs_sd**2
     person_time_obs_var = cfg.person_time_obs_sd**2
@@ -262,8 +274,9 @@ def add_strength_ratings(
             ]
             if len(active_rows) >= 2:
                 # 2a. Adjusted km-time updates (excluding gallopers with distorted times).
-                track_key = (track_ids[r_start], track_conds[r_start])
-                baseline = track_baselines.get(track_key, global_km_baseline)
+                coldblood = bool(is_coldbloods[r_start])
+                track_key = (track_ids[r_start], track_conds[r_start], coldblood)
+                baseline = track_baselines.get(track_key, global_km_baselines[coldblood])
                 conv_times: list[tuple[int, float]] = []
                 for row_i in active_rows:
                     km = km_times[row_i]
@@ -277,7 +290,7 @@ def add_strength_ratings(
                         conv_times.append((row_i, conv))
 
                 if conv_times:
-                    # Update entity time ratings against the pre-race track/condition baseline.
+                    # Update entity time ratings vs the pre-race track/condition/breed baseline.
                     for row_i, conv in conv_times:
                         adj_time = conv - baseline
                         hk = horse_keys[row_i]
@@ -320,34 +333,32 @@ def add_strength_ratings(
                                 cfg.time_min_rd,
                             )
 
-                    # Update track/condition baseline via EWMA.
+                    # Update track/condition/breed baseline via EWMA.
                     race_med = float(np.median([t for _, t in conv_times]))
                     alpha = cfg.track_variant_alpha
                     track_baselines[track_key] = (1.0 - alpha) * baseline + alpha * race_med
-                    global_km_baseline = (1.0 - alpha * 0.2) * global_km_baseline + (
-                        alpha * 0.2
-                    ) * race_med
+                    global_km_baselines[coldblood] = (1.0 - alpha * 0.2) * global_km_baselines[
+                        coldblood
+                    ] + (alpha * 0.2) * race_med
 
                 # 2b. Competitive finish-order Elo/Glicko updates.
+                # Pairwise Bradley-Terry expected scores average to exactly 0.5 across
+                # the field, matching the [0, 1] rank-based actual_score without inflation.
                 field_size = len(active_rows)
                 pre_ratings = np.array(
                     [horse_elo_mean[row_i] for row_i in active_rows], dtype=np.float64
                 )
-                shifted = pre_ratings - float(np.max(pre_ratings))
-                exp_r = np.exp(shifted)
-                expected_win = exp_r / float(np.sum(exp_r))
+                diff = np.clip(pre_ratings[:, None] - pre_ratings[None, :], -20.0, 20.0)
+                pairwise = 1.0 / (1.0 + np.exp(-diff))
+                expected_scores = (np.sum(pairwise, axis=1) - 0.5) / (field_size - 1)
                 field_mean_rating = float(np.mean(pre_ratings))
 
                 for pos_idx, row_i in enumerate(active_rows):
                     actual_score = _finish_score(
                         is_winners[row_i], places[row_i], finish_orders[row_i], field_size
                     )
-                    # Convert expected win prob + field strength into a centered performance target.
-                    expected_score = 0.5 * (expected_win[pos_idx] * field_size)
-                    expected_score = float(
-                        np.clip(expected_score / max(1.0, field_size * 0.5), 0.0, 1.0)
-                    )
-                    # Target rating: field average + performance surprise scaled to logit units.
+                    expected_score = float(expected_scores[pos_idx])
+                    # Target rating: field average + zero-mean performance surprise in logit units.
                     perf_obs = field_mean_rating + 2.5 * (actual_score - expected_score)
 
                     hk = horse_keys[row_i]

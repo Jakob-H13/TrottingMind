@@ -8,6 +8,10 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 _FIRST_PRIZE_RE = re.compile(r"Pris:\s*([\d.]+)")
+_MAX_MONEY_RE = re.compile(
+    r"(?:högst|[-\u2013])\s*(\d{1,3}(?:\.\d{3})+|\d{4,})\s*kr",
+    re.IGNORECASE,
+)
 
 
 class AtgBaseModel(BaseModel):
@@ -328,6 +332,20 @@ class RaceData(AtgBaseModel):
         """Return ``True`` when the race name or terms indicate a spårtrappa."""
         text = " ".join(part for part in (self.name or "", *self.terms) if part).casefold()
         return "spårtrappa" in text
+
+    def max_money_sek(self) -> int | None:
+        """Parse the upper career-earnings limit in SEK from race proposition terms."""
+        if not self.terms:
+            return None
+        matches: list[int] = []
+        for term in self.terms:
+            for raw in _MAX_MONEY_RE.findall(term):
+                digits = raw.replace(".", "")
+                if digits.isdigit():
+                    val = int(digits)
+                    if val > 0:
+                        matches.append(val)
+        return max(matches) if matches else None
 
 
 class GameResponse(AtgBaseModel):
