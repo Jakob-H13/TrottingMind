@@ -326,11 +326,15 @@ def _optimize_in_order(
     low_price = _MIN_ROW_PRICE
     high_price = max(1.0, max_possible_score)
     for _ in range(_PRICE_SEARCH_STEPS):
+        if high_price <= low_price * 1.005:
+            break
         price = math.sqrt(low_price * high_price)
         selection = _select_for_price(solver, root, price, max_coupons)
         if selection.rows <= max_rows:
             if selection.coupons and (best is None or selection.score > best.score):
                 best = selection
+            if selection.rows == max_rows:
+                break
             high_price = price
         else:
             low_price = price
@@ -396,7 +400,10 @@ def optimize_system_multi_coupon(
         objective=objective,
         ev_weight=ev_weight,
     )
-    max_rows = game_config.max_rows_for_budget(max_stake_sek)
+    total_grid_rows = math.prod(p.max_count for p in prepared)
+    max_rows = min(game_config.max_rows_for_budget(max_stake_sek), total_grid_rows)
+    if max_rows <= 1 or max_rows >= total_grid_rows:
+        return MultiCouponSystem(game_config=game_config, coupons=(single,), game_id=game_id)
     single_score = _coupon_score(single, prepared)
 
     best_coupons: list[_Coupon] | None = None
