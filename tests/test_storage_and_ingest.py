@@ -236,3 +236,67 @@ def test_ingest_date_range_supports_progress_and_stop(tmp_path: Path) -> None:
 
     assert summary.days_processed == 1
     assert progress_calls == [(1, 3, date(2025, 11, 15))]
+
+
+def test_write_parquet_atomic_retries_transient_permission_error(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import polars as pl
+
+    from src.data.storage import _write_parquet_atomic
+
+    target = tmp_path / "starts.parquet"
+    frame = pl.DataFrame({"race_id": ["2025-11-15_14_1"], "start_number": [1]})
+
+    original_replace = Path.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(self: Path, dest: Path) -> Path:
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise PermissionError("simulated WinError 5")
+        return original_replace(self, dest)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    _write_parquet_atomic(frame, target, max_retries=5, retry_delay=0.0)
+
+    assert attempts["count"] == 3
+    assert target.exists()
+    assert not target.with_suffix(".parquet.tmp").exists()
+    assert pl.read_parquet(target).height == 1
+
+
+def test_store_concurrent_reads_and_upserts(tmp_path: Path) -> None:
+    import threading
+
+    from src.data.schemas import RaceData
+    from src.data.storage import flatten_race_to_frames
+
+    processed_dir = tmp_path / "processed"
+    writer_store = RaceDataStore(processed_dir)
+    reader_store = RaceDataStore(processed_dir)
+    errors: list[BaseException] = []
+    done = threading.Event()
+
+    def reader() -> None:
+        try:
+            while not done.is_set():
+                reader_store.load_races()
+                reader_store.load_starts()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    try:
+        for num in range(1, 20):
+            race = RaceData.model_validate(_sample_race(f"2025-11-15_14_{num}", num))
+            r_df, s_df = flatten_race_to_frames(race)
+            writer_store.upsert_frames(r_df, s_df)
+    finally:
+        done.set()
+        thread.join(timeout=5.0)
+
+    assert not errors
+    assert reader_store.load_races().height == 19

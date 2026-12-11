@@ -24,10 +24,20 @@ class IngestSnapshot:
     days_done: int = 0
     total_days: int = 0
     current_day: date | None = None
+    initial_races_stored: int = 0
+    initial_starts_stored: int = 0
     total_races_stored: int = 0
     total_starts_stored: int = 0
     summary: IngestionSummary | None = None
     error: str | None = None
+
+    @property
+    def races_added(self) -> int:
+        return max(0, self.total_races_stored - self.initial_races_stored)
+
+    @property
+    def starts_added(self) -> int:
+        return max(0, self.total_starts_stored - self.initial_starts_stored)
 
 
 class BackgroundIngestManager:
@@ -51,6 +61,8 @@ class BackgroundIngestManager:
         end_date: date,
         *,
         include_all_trot_races: bool = True,
+        initial_races_stored: int = 0,
+        initial_starts_stored: int = 0,
     ) -> bool:
         """Start a background ingestion job if none is currently running."""
         with self._lock:
@@ -66,11 +78,22 @@ class BackgroundIngestManager:
                 days_done=0,
                 total_days=total_days,
                 current_day=start_date,
+                initial_races_stored=initial_races_stored,
+                initial_starts_stored=initial_starts_stored,
+                total_races_stored=initial_races_stored,
+                total_starts_stored=initial_starts_stored,
             )
 
         thread = threading.Thread(
             target=self._run_job,
-            args=(data_dir, start_date, end_date, include_all_trot_races),
+            args=(
+                data_dir,
+                start_date,
+                end_date,
+                include_all_trot_races,
+                initial_races_stored,
+                initial_starts_stored,
+            ),
             daemon=True,
             name="trottingmind-ingest",
         )
@@ -89,6 +112,8 @@ class BackgroundIngestManager:
         start_date: date,
         end_date: date,
         include_all_trot_races: bool,
+        initial_races_stored: int,
+        initial_starts_stored: int,
     ) -> None:
         store = RaceDataStore(data_dir / "processed")
         cache = RawJsonCache(data_dir / "raw")
@@ -109,6 +134,8 @@ class BackgroundIngestManager:
                     days_done=day_idx,
                     total_days=total_days,
                     current_day=day,
+                    initial_races_stored=initial_races_stored,
+                    initial_starts_stored=initial_starts_stored,
                     total_races_stored=races_stored,
                     total_starts_stored=starts_stored,
                 )
@@ -134,6 +161,8 @@ class BackgroundIngestManager:
                     days_done=summary.days_processed,
                     total_days=max(0, (end_date - start_date).days + 1),
                     current_day=self._snapshot.current_day,
+                    initial_races_stored=initial_races_stored,
+                    initial_starts_stored=initial_starts_stored,
                     total_races_stored=summary.total_races_stored,
                     total_starts_stored=summary.total_starts_stored,
                     summary=summary,
@@ -148,6 +177,8 @@ class BackgroundIngestManager:
                     days_done=self._snapshot.days_done,
                     total_days=self._snapshot.total_days,
                     current_day=self._snapshot.current_day,
+                    initial_races_stored=initial_races_stored,
+                    initial_starts_stored=initial_starts_stored,
                     total_races_stored=self._snapshot.total_races_stored,
                     total_starts_stored=self._snapshot.total_starts_stored,
                     error=str(exc),

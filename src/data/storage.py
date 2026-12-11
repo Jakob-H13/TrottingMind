@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,21 @@ import polars as pl
 from src.data.schemas import GameResponse, RaceData
 
 logger = logging.getLogger(__name__)
+
+_STORE_LOCKS_GUARD = threading.Lock()
+_STORE_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_store_lock(processed_dir: Path) -> threading.RLock:
+    """Return a process-wide reentrant lock for ``processed_dir``."""
+    key = processed_dir.resolve()
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _STORE_LOCKS[key] = lock
+        return lock
+
 
 RACES_SCHEMA: dict[str, pl.DataType] = {
     "race_id": pl.String(),
@@ -133,6 +150,7 @@ class RaceDataStore:
 
     def __init__(self, processed_dir: Path = Path("data/processed")) -> None:
         self.processed_dir = processed_dir
+        self._lock = _get_store_lock(processed_dir)
 
     @property
     def races_path(self) -> Path:
@@ -143,47 +161,50 @@ class RaceDataStore:
         return self.processed_dir / "starts.parquet"
 
     def load_races(self) -> pl.DataFrame:
-        if not self.races_path.exists():
-            return empty_races_frame()
-        return _align_to_schema(pl.read_parquet(self.races_path), RACES_SCHEMA)
+        with self._lock:
+            if not self.races_path.exists():
+                return empty_races_frame()
+            return _align_to_schema(pl.read_parquet(self.races_path), RACES_SCHEMA)
 
     def load_starts(self) -> pl.DataFrame:
-        if not self.starts_path.exists():
-            return empty_starts_frame()
-        return _align_to_schema(pl.read_parquet(self.starts_path), STARTS_SCHEMA)
+        with self._lock:
+            if not self.starts_path.exists():
+                return empty_starts_frame()
+            return _align_to_schema(pl.read_parquet(self.starts_path), STARTS_SCHEMA)
 
     def upsert_frames(self, races_df: pl.DataFrame, starts_df: pl.DataFrame) -> tuple[int, int]:
         """Merge new race and start rows into Parquet datasets, deduplicating by primary key.
 
         Returns the total ``(num_races, num_starts)`` stored after the upsert.
         """
-        self.processed_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.processed_dir.mkdir(parents=True, exist_ok=True)
 
-        merged_races = _merge_dedup(
-            existing=self.load_races(),
-            incoming=races_df,
-            key_cols=["race_id"],
-            sort_cols=["race_date", "race_id"],
-        )
-        merged_starts = _merge_dedup(
-            existing=self.load_starts(),
-            incoming=starts_df,
-            key_cols=["race_id", "start_number"],
-            sort_cols=["race_date", "race_id", "start_number"],
-        )
+            merged_races = _merge_dedup(
+                existing=self.load_races(),
+                incoming=races_df,
+                key_cols=["race_id"],
+                sort_cols=["race_date", "race_id"],
+            )
+            merged_starts = _merge_dedup(
+                existing=self.load_starts(),
+                incoming=starts_df,
+                key_cols=["race_id", "start_number"],
+                sort_cols=["race_date", "race_id", "start_number"],
+            )
 
-        _write_parquet_atomic(merged_races, self.races_path)
-        _write_parquet_atomic(merged_starts, self.starts_path)
-        logger.debug(
-            "Upserted Parquet store: %d races, %d starts",
-            merged_races.height,
-            merged_starts.height,
-        )
-        return merged_races.height, merged_starts.height
+            _write_parquet_atomic(merged_races, self.races_path)
+            _write_parquet_atomic(merged_starts, self.starts_path)
+            logger.debug(
+                "Upserted Parquet store: %d races, %d starts",
+                merged_races.height,
+                merged_starts.height,
+            )
+            return merged_races.height, merged_starts.height
 
     def query(self, sql: str) -> pl.DataFrame:
         """Run a read-only DuckDB SQL query against ``races`` and ``starts`` views."""
-        with duckdb.connect(database=":memory:") as conn:
+        with self._lock, duckdb.connect(database=":memory:") as conn:
             self._register_parquet_view(conn, "races", self.races_path, RACES_SCHEMA)
             self._register_parquet_view(conn, "starts", self.starts_path, STARTS_SCHEMA)
             cursor = conn.execute(sql)
@@ -234,10 +255,25 @@ def _merge_dedup(
     return combined.unique(subset=key_cols, keep="last", maintain_order=True).sort(sort_cols)
 
 
-def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
+def _write_parquet_atomic(
+    frame: pl.DataFrame,
+    path: Path,
+    *,
+    max_retries: int = 10,
+    retry_delay: float = 0.05,
+) -> None:
+    """Write ``frame`` atomically, retrying transient Windows ``PermissionError`` locks."""
     tmp_path = path.with_suffix(".parquet.tmp")
     frame.write_parquet(tmp_path)
-    tmp_path.replace(path)
+    for attempt in range(max_retries):
+        try:
+            tmp_path.replace(path)
+            return
+        except PermissionError:
+            if attempt == max_retries - 1:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            time.sleep(retry_delay * (attempt + 1))
 
 
 def _align_to_schema(frame: pl.DataFrame, schema: dict[str, pl.DataType]) -> pl.DataFrame:

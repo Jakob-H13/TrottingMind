@@ -89,20 +89,65 @@ def _get_ingest_manager() -> BackgroundIngestManager:
     return BackgroundIngestManager()
 
 
+@st.fragment(run_every="2s")
+def _render_live_db_metrics(
+    data_dir: Path,
+    base_date_span: str,
+    manager: BackgroundIngestManager,
+) -> None:
+    snap = manager.snapshot()
+    col1, col2, col3 = st.columns(3)
+    if snap.data_dir == data_dir:
+        races_delta = f"+{snap.races_added:,}" if snap.races_added > 0 else None
+        starts_delta = f"+{snap.starts_added:,}" if snap.starts_added > 0 else None
+        col1.metric("Antal lopp", f"{snap.total_races_stored:,}", delta=races_delta)
+        col2.metric("Antal starter", f"{snap.total_starts_stored:,}", delta=starts_delta)
+    else:
+        col1.metric("Antal lopp", "-")
+        col2.metric("Antal starter", "-")
+    col3.metric("Datumspann", base_date_span)
+
+
+@st.fragment(run_every="2s")
+def _render_live_ingest_progress(manager: BackgroundIngestManager) -> None:
+    snap = manager.snapshot()
+    if snap.status != "running":
+        st.rerun(scope="app")
+        return
+
+    fraction = snap.days_done / snap.total_days if snap.total_days > 0 else 0.0
+    day_label = snap.current_day.isoformat() if snap.current_day else ""
+    delta_suffix = f" (+{snap.races_added:,} nya)" if snap.races_added > 0 else ""
+    st.progress(
+        min(1.0, max(0.0, fraction)),
+        text=f"{snap.total_races_stored:,} lopp lagrade{delta_suffix} — {day_label}",
+    )
+    if st.button("Avbryt inhämtning"):
+        manager.cancel()
+        st.rerun(scope="app")
+
+
 def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
     st.header("Lokal databas (Parquet)")
     races = store.load_races()
     starts = store.load_starts()
 
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Antal lopp", f"{races.height:,}")
-    col2.metric("Antal starter", f"{starts.height:,}")
     if races.height > 0:
-        min_d = races["race_date"].min()
-        max_d = races["race_date"].max()
-        col3.metric("Datumspann", f"{min_d} - {max_d}")
+        date_span = f"{races['race_date'].min()} - {races['race_date'].max()}"
     else:
-        col3.metric("Datumspann", "Ingen data")
+        date_span = "Ingen data"
+
+    manager = _get_ingest_manager()
+    snap = manager.snapshot()
+    is_running = snap.status == "running"
+
+    if is_running and snap.data_dir == data_dir:
+        _render_live_db_metrics(data_dir, date_span, manager)
+    else:
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Antal lopp", f"{races.height:,}")
+        col2.metric("Antal starter", f"{starts.height:,}")
+        col3.metric("Datumspann", date_span)
 
     st.subheader("Hämta historiska lopp från ATG")
     st.caption(
@@ -118,10 +163,6 @@ def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
         value=False,
     )
 
-    manager = _get_ingest_manager()
-    snap = manager.snapshot()
-    is_running = snap.status == "running"
-
     if st.button("Hämta data från ATG", type="primary", disabled=is_running):
         if end_d < start_d:
             st.error("Slutdatum måste vara samma som eller efter startdatum.")
@@ -131,36 +172,21 @@ def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
                 start_d,
                 end_d,
                 include_all_trot_races=not pool_only,
+                initial_races_stored=races.height,
+                initial_starts_stored=starts.height,
             )
             st.rerun()
 
-    if snap.status == "running":
-        fraction = snap.days_done / snap.total_days if snap.total_days > 0 else 0.0
-        day_label = snap.current_day.isoformat() if snap.current_day else ""
-        st.progress(
-            min(1.0, max(0.0, fraction)),
-            text=(
-                f"Hämtar data i bakgrunden: dag {snap.days_done}/{snap.total_days} ({day_label})"
-            ),
-        )
-        b1, b2 = st.columns(2)
-        if b1.button("Uppdatera status"):
-            st.rerun()
-        if b2.button("Avbryt inhämtning"):
-            manager.cancel()
-            st.rerun()
-        st.caption("Du kan fritt byta flik eller uppdatera sidan medan hämtningen pågår.")
+    if is_running:
+        _render_live_ingest_progress(manager)
     elif snap.status == "completed" and snap.summary is not None:
         st.success(
-            f"Klart! Hämtade {snap.summary.races_ingested} lopp och "
-            f"{snap.summary.starts_ingested} starter "
-            f"(totalt lagrat: {snap.summary.total_races_stored} lopp)."
+            f"Klart! Hämtade {snap.summary.races_ingested:,} lopp och "
+            f"{snap.summary.starts_ingested:,} starter "
+            f"(totalt lagrat: {snap.summary.total_races_stored:,} lopp)."
         )
     elif snap.status == "cancelled" and snap.summary is not None:
-        st.warning(
-            f"Inhämtningen avbröts efter {snap.summary.days_processed} av {snap.total_days} dagar. "
-            f"Redan hämtade dagar är sparade ({snap.summary.total_races_stored} lopp lagrade)."
-        )
+        st.warning(f"Inhämtningen avbröts ({snap.summary.total_races_stored:,} lopp lagrade).")
     elif snap.status == "failed":
         st.error(f"Fel vid inhämtning: {snap.error}")
 
