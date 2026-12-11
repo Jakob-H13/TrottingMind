@@ -11,6 +11,15 @@ import typer
 
 from src import __version__
 from src.data import AtgApiClient, RaceDataStore, RawJsonCache, ingest_date_range
+from src.models import (
+    BetDistributionBaseline,
+    MarketOddsBaseline,
+    RaceRankingModel,
+    SplitConfig,
+    UniformBaseline,
+    chronological_split,
+    compare_models,
+)
 
 app = typer.Typer(
     name="trottingmind",
@@ -129,6 +138,67 @@ def ingest_snapshot(
         game, saved_path = client.snapshot_game(game_id)
 
     typer.echo(f"Sparade snapshot för {game.id} ({len(game.races)} lopp) till {saved_path}.")
+
+
+@app.command("backtest")
+def run_baseline_backtest(
+    train_end: Annotated[
+        str,
+        typer.Option("--train-end", help="Sista träningsdatum (YYYY-MM-DD)."),
+    ],
+    eval_end: Annotated[
+        str,
+        typer.Option("--eval-end", help="Sista utvärderingsdatum (YYYY-MM-DD)."),
+    ],
+    lookback_days: Annotated[
+        int | None,
+        typer.Option(
+            "--lookback-days",
+            help="Valfritt antal historiska dagar bakåt i träningsfönstret.",
+        ),
+    ] = None,
+    data_dir: Annotated[
+        Path,
+        typer.Option("--data-dir", help="Rotmapp för bearbetad Parquet-data."),
+    ] = Path("data"),
+) -> None:
+    """Kör kronologisk backtest för baselinemodellerna på lokal Parquet-data."""
+    store = RaceDataStore(data_dir / "processed")
+    starts = store.load_starts()
+    if starts.height == 0:
+        typer.echo("Ingen lokal data hittades. Kör 'trottingmind ingest history' först.")
+        raise typer.Exit(code=1)
+
+    split = chronological_split(
+        starts,
+        SplitConfig(
+            train_end_date=date.fromisoformat(train_end),
+            val_end_date=date.fromisoformat(eval_end),
+            lookback_days=lookback_days,
+        ),
+    )
+
+    models: list[RaceRankingModel] = [
+        MarketOddsBaseline(),
+        BetDistributionBaseline(),
+        UniformBaseline(),
+    ]
+    results = compare_models(models, split.train, split.validation)
+
+    typer.echo(
+        f"Backtest ({train_end} < datum <= {eval_end}) — "
+        f"{results[0].overall_metrics.num_races} lopp:"
+    )
+    for res in results:
+        m = res.overall_metrics
+        top1 = m.top_k_hit_rates.get(1, float("nan")) * 100.0
+        top3 = m.top_k_hit_rates.get(3, float("nan")) * 100.0
+        typer.echo(
+            f"  {res.model_name:<18} | snittrank: {m.mean_winner_rank:.2f} "
+            f"| topp-1: {top1:5.1f}% | topp-3: {top3:5.1f}% "
+            f"| log-loss: {m.race_log_loss:.3f} | Brier: {m.brier_score:.4f} "
+            f"| ECE: {m.expected_calibration_error:.4f}"
+        )
 
 
 if __name__ == "__main__":
