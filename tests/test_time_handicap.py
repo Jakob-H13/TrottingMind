@@ -215,3 +215,105 @@ def test_time_handicap_registered_and_extracts_start_points() -> None:
     )
     _, starts = flatten_race_to_frames(race)
     assert starts["horse_start_points"].to_list() == [1450]
+
+
+def test_time_handicap_learns_deductions_and_ignores_market_odds() -> None:
+    from datetime import date, timedelta
+
+    import numpy as np
+
+    rng = np.random.default_rng(11)
+    rows: list[dict[str, object]] = []
+    start_day = date(2026, 1, 1)
+    for r_idx in range(45):
+        day = (start_day + timedelta(days=r_idx)).isoformat()
+        rid = f"{day}_5_1"
+        times = rng.normal(74.0, 1.0, size=6)
+        logits = -(times - np.mean(times)) * 1.2
+        probs = np.exp(logits - np.max(logits))
+        probs = probs / np.sum(probs)
+        winner = int(rng.choice(6, p=probs))
+        for h in range(6):
+            rows.append(
+                {
+                    "race_id": rid,
+                    "race_date": day,
+                    "start_number": h + 1,
+                    "post_position": h + 1,
+                    "distance": 2140,
+                    "start_method": "auto",
+                    "scratched": False,
+                    "horse_id": 500 + (r_idx * 2 + h) % 24,
+                    "horse_name": f"H{h}",
+                    "horse_age": 5,
+                    "horse_sex": "gelding",
+                    "horse_money_sek": 300_000,
+                    "horse_life_wins": 4,
+                    "horse_start_points": 800,
+                    "horse_record_seconds": round(float(times[h]), 1),
+                    "front_shoe": True,
+                    "back_shoe": True,
+                    "driver_id": 10 + h,
+                    "trainer_id": 50 + h,
+                    "win_odds": round(float(1.0 / probs[h]), 2),
+                    "bet_distribution_pct": round(float(probs[h] * 100.0), 2),
+                    "place": 1 if h == winner else 0,
+                    "finish_order": 1 if h == winner else 4,
+                    "km_time_seconds": round(float(times[h]), 1),
+                    "galloped": False,
+                    "is_winner": h == winner,
+                }
+            )
+
+    featured = build_features(pl.DataFrame(rows))
+    train = featured.filter(pl.col("race_date") <= "2026-02-04")
+    ev = featured.filter(pl.col("race_date") > "2026-02-04")
+
+    model = TimeHandicapModel(learn_weights=True).fit(train)
+    assert model.learned_deductions_
+    preds = model.predict_proba(ev)
+    sums = preds.group_by("race_id").agg(pl.col("predicted_prob").sum())["predicted_prob"].to_list()
+    assert all(s == pytest.approx(1.0) for s in sums)
+
+    # Distorting odds and bet distribution on eval races must not change predictions.
+    distorted = ev.with_columns(
+        (pl.col("bet_distribution_pct") * 0.1 + 1.0).alias("bet_distribution_pct"),
+        (pl.col("win_odds") * 5.0).alias("win_odds"),
+    )
+    assert model.predict_proba(distorted)["predicted_prob"].to_list() == pytest.approx(
+        preds["predicted_prob"].to_list()
+    )
+
+
+def test_spartrappa_flag_removes_regular_back_row_penalty() -> None:
+    race = RaceData.model_validate(
+        {
+            "id": "2026-12-05_6_11",
+            "date": "2026-12-05",
+            "number": 11,
+            "distance": 2640,
+            "startMethod": "auto",
+            "terms": ["3-åriga och äldre. Spårtrappa."],
+            "starts": [
+                {
+                    "number": 15,
+                    "postPosition": 15,
+                    "distance": 2640,
+                    "horse": {
+                        "id": 15,
+                        "name": "Hobart",
+                        "record": {"time": {"minutes": 1, "seconds": 12, "tenths": 0}},
+                    },
+                }
+            ],
+        }
+    )
+    races_df, starts_df = flatten_race_to_frames(race)
+    assert races_df["is_spartrappa"].to_list() == [True]
+
+    model = TimeHandicapModel(learn_weights=False)
+    spartrappa_time = model.adjusted_times(build_features(starts_df, races_df))[0]
+    regular_time = model.adjusted_times(
+        build_features(starts_df, races_df.with_columns(pl.lit(False).alias("is_spartrappa")))
+    )[0]
+    assert regular_time - spartrappa_time == pytest.approx(model.config.auto_back_row_penalty)

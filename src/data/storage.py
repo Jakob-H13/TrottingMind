@@ -50,6 +50,7 @@ RACES_SCHEMA: dict[str, pl.DataType] = {
     "track_condition": pl.String(),
     "prize_text": pl.String(),
     "first_prize_sek": pl.Int64(),
+    "is_spartrappa": pl.Boolean(),
     "num_starts": pl.Int64(),
 }
 
@@ -340,6 +341,7 @@ def _race_to_row(
         "track_condition": track.condition if track else None,
         "prize_text": race.prize,
         "first_prize_sek": race.first_prize_sek(),
+        "is_spartrappa": race.is_spartrappa(),
         "num_starts": len(race.starts),
     }
 

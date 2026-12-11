@@ -131,6 +131,7 @@ TIME_MODEL_FEATURES: tuple[str, ...] = (
     "feat_trainer_changed",
     "feat_won_last_race",
     "feat_poor_last_race",
+    "feat_is_spartrappa",
 )
 
 _NON_MARKET_FEATURES: tuple[str, ...] = (
@@ -236,6 +237,7 @@ _INPUT_COLUMNS: dict[str, pl.DataType] = {
     "start_method": pl.String(),
     "track_id": pl.Int64(),
     "track_condition": pl.String(),
+    "is_spartrappa": pl.Boolean(),
     **{
         f"{entity}_{period}_{field}": pl.Int64()
         for entity, periods in (
@@ -253,6 +255,7 @@ _RACE_JOIN_COLUMNS: tuple[str, ...] = (
     "start_method",
     "track_id",
     "track_condition",
+    "is_spartrappa",
     "scheduled_start_time",
     "race_number",
     "leg_number",
@@ -494,6 +497,7 @@ def _add_prerace_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.DataFr
             .alias("feat_log_odds_prob_no_pool"),
             pl.coalesce("feat_log_bet_dist_prob", "feat_log_implied_prob").alias("_log_crowd"),
             pl.col("_has_dist").cast(pl.Float64).alias("feat_has_bet_dist"),
+            pl.col("is_spartrappa").fill_null(False).cast(pl.Float64).alias("feat_is_spartrappa"),
             is_auto.cast(pl.Float64).alias("feat_is_auto_start"),
             pl.col("first_prize_sek")
             .cast(pl.Float64)

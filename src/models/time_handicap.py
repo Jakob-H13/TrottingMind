@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import polars as pl
+from scipy.optimize import minimize
 
 from src.features.pipeline import (
     VOLTE_TO_AUTO_SECONDS,
@@ -17,6 +18,38 @@ from src.models.race_softmax import (
     fit_softmax_temperature,
     probabilities_from_logits,
     uniform_probabilities,
+)
+
+_MIN_LEARN_RACES = 20
+
+_COMPONENT_COLUMNS: tuple[str, ...] = (
+    "conv_km_rel",
+    "conv_rec_rel",
+    "handicap_sec",
+    "most_wins",
+    "auto_4_5",
+    "auto_back",
+    "spartrappa_back",
+    "volte_1_6",
+    "first_bf_all",
+    "bf_all",
+    "bf_back",
+    "heavy_bf",
+    "poor_last",
+    "layoff",
+    "new_trainer",
+    "won_last",
+    "sp_z",
+    "drv_wr",
+    "trn_wr",
+    "money_z",
+    "rec_wr",
+    "rec_t3",
+    "gallop",
+    "is_mare",
+    "overqual_mare",
+    "age",
+    "am_sulky",
 )
 
 
@@ -34,7 +67,8 @@ class TimeModelConfig:
     most_wins_deduction: float = -0.70
     # Post position adjustments.
     auto_prime_post_deduction: float = -0.40  # posts 4-5 behind the gate
-    auto_back_row_penalty: float = 0.25  # posts >= 9 behind the gate
+    auto_back_row_penalty: float = 0.25  # posts >= 9 in regular auto races
+    spartrappa_back_row_adjustment: float = 0.0  # posts >= 9 in spårtrappa (richest horses)
     volte_prime_post_deduction: float = -0.40  # posts 1 & 6 in volte start
     # Shoe adjustments.
     first_barefoot_all_deduction: float = -0.50
@@ -62,37 +96,82 @@ class TimeModelConfig:
 
 
 class TimeHandicapModel:
-    """Classic Swedish trotting time-handicapping model implementing ``RaceRankingModel``.
+    """Swedish trotting time-handicapping model implementing ``RaceRankingModel``.
 
     Starts from each horse's distance-, start-method-, and handicap-converted kilometer
     time (using 1640 = 2140 - 1.5, 2640 = 2140 + 1.0, 3140 = 2640 + 0.5, and 0.9 / 0.7
     / 0.6 / 0.5 s per 20m handicap), then applies domain deductions and penalties.
 
-    ``fit()`` calibrates a single softmax temperature on historical races so predicted
-    probabilities are well-calibrated for system construction without changing the
-    time-based ranking order.
+    With ``learn_weights=True`` (default), ``fit()`` learns the optimal L2-regularized
+    second-deductions from historical races (without using odds or bet distribution),
+    falling back to the fixed ``TimeModelConfig`` deductions when fewer than 20 training
+    races are available.
     """
 
     def __init__(
         self,
         *,
         config: TimeModelConfig | None = None,
+        learn_weights: bool = True,
+        l2_reg: float = 0.005,
         name: str = "time_handicap",
     ) -> None:
         self.config = config or TimeModelConfig()
+        self.learn_weights = learn_weights
+        self.l2_reg = l2_reg
         self.name = name
         self.temperature_: float = self.config.default_temperature
+        self._raw_weights: np.ndarray | None = None
+        self._time_scale: float = 1.0
+        self.learned_deductions_: dict[str, float] = {}
 
     def fit(self, train_starts: pl.DataFrame) -> TimeHandicapModel:
-        """Calibrate softmax temperature on completed non-scratched training races."""
+        """Fit learned time deductions (or calibrate temperature for fixed rules)."""
         self.temperature_ = self.config.default_temperature
+        self._raw_weights = None
+        self._time_scale = 1.0
+        self.learned_deductions_ = {}
+
         completed = completed_training_starts(train_starts)
         if completed.height == 0:
             return self
 
-        adj_times = self.adjusted_times(completed)
         segments = RaceSegments.from_sorted_race_ids(completed["race_id"])
         targets = segments.winner_targets(completed["is_winner"].to_numpy())
+
+        if self.learn_weights and segments.num_races >= _MIN_LEARN_RACES:
+            x_mat = _extract_component_matrix(completed, self.config)
+            stds = np.std(x_mat, axis=0)
+            scales = np.where(stds > 1e-8, stds, 1.0)
+            x_scaled = x_mat / scales
+            num_races = float(segments.num_races)
+            l2 = self.l2_reg
+
+            def loss_and_grad(w: np.ndarray) -> tuple[float, np.ndarray]:
+                probs = segments.softmax(x_scaled @ w)
+                loss = -float(np.sum(targets * np.log(np.clip(probs, 1e-15, 1.0)))) / num_races
+                grad = x_scaled.T @ (probs - targets) / num_races
+                return loss + 0.5 * l2 * float(np.dot(w, w)), grad + l2 * w
+
+            res = minimize(
+                loss_and_grad,
+                x0=np.zeros(x_scaled.shape[1], dtype=np.float64),
+                jac=True,
+                method="L-BFGS-B",
+            )
+            raw_w = (res.x / scales).astype(np.float64)
+            self._raw_weights = raw_w
+            # Convert logit weights to equivalent seconds using the combined base-time slope.
+            slope = -(float(raw_w[0]) + float(raw_w[1]))
+            self._time_scale = slope if slope > 1e-4 else 1.0
+            self.learned_deductions_ = {
+                col: round(-float(w) / self._time_scale, 3)
+                for col, w in zip(_COMPONENT_COLUMNS, raw_w, strict=True)
+            }
+            self.temperature_ = 1.0
+            return self
+
+        adj_times = _compute_adjusted_times(completed, self.config).to_numpy().astype(np.float64)
         self.temperature_ = fit_softmax_temperature(
             segments, -adj_times, targets, bounds=(0.1, 10.0)
         )
@@ -102,6 +181,8 @@ class TimeHandicapModel:
         """Return each starter's adjusted km-time (in seconds, lower is better)."""
         if starts.height == 0:
             return np.zeros(0, dtype=np.float64)
+        if self._raw_weights is not None:
+            return _learned_adjusted_times(starts, self.config, self._raw_weights, self._time_scale)
         return _compute_adjusted_times(starts, self.config).to_numpy().astype(np.float64)
 
     def predict_proba(self, starts: pl.DataFrame) -> pl.DataFrame:
@@ -109,6 +190,17 @@ class TimeHandicapModel:
         if starts.height == 0:
             return uniform_probabilities(starts).with_columns(
                 pl.lit(None, dtype=pl.Float64()).alias("adjusted_km_time")
+            )
+
+        if self._raw_weights is not None:
+            x_mat = _extract_component_matrix(starts, self.config)
+            logits = x_mat @ self._raw_weights
+            adj_arr = _learned_adjusted_times(
+                starts, self.config, self._raw_weights, self._time_scale
+            )
+            predicted = probabilities_from_logits(starts, logits)
+            return predicted.with_columns(
+                pl.Series("adjusted_km_time", np.round(adj_arr, 2), dtype=pl.Float64())
             )
 
         adj_series = _compute_adjusted_times(starts, self.config)
@@ -121,10 +213,210 @@ def _col_or_null(df: pl.DataFrame, name: str, dtype: pl.DataType) -> pl.Expr:
     return pl.col(name).cast(dtype) if name in df.columns else pl.lit(None, dtype=dtype)
 
 
+def _to_race_offset(starts: pl.DataFrame) -> np.ndarray:
+    dist_vals = (
+        starts["feat_race_distance"].cast(pl.Float64).fill_null(2140.0).to_list()
+        if "feat_race_distance" in starts.columns
+        else [2140.0] * starts.height
+    )
+    auto_vals = (
+        (starts["feat_is_auto_start"].fill_null(0.0) == 1.0).to_list()
+        if "feat_is_auto_start" in starts.columns
+        else [True] * starts.height
+    )
+    return np.array(
+        [
+            -distance_to_2140_offset(d) - (0.0 if a else VOLTE_TO_AUTO_SECONDS)
+            for d, a in zip(dist_vals, auto_vals, strict=True)
+        ],
+        dtype=np.float64,
+    )
+
+
+def _extract_component_matrix(starts: pl.DataFrame, cfg: TimeModelConfig) -> np.ndarray:
+    """Build the pure non-market time-handicapping feature matrix."""
+    is_active = ~pl.col("scratched").fill_null(False)
+    is_auto = _col_or_null(starts, "feat_is_auto_start", pl.Float64()).fill_null(0.0) == 1.0
+    is_spartrappa = _col_or_null(starts, "feat_is_spartrappa", pl.Float64()).fill_null(0.0) == 1.0
+    post = _col_or_null(starts, "post_position", pl.Int64())
+    bf_front = _col_or_null(starts, "feat_barefoot_front", pl.Float64()).fill_null(0.0) == 1.0
+    bf_back_raw = _col_or_null(starts, "feat_barefoot_back", pl.Float64()).fill_null(0.0) == 1.0
+    bf_all = bf_front & bf_back_raw
+    bf_back = bf_back_raw & (~bf_all)
+    track_cond = _col_or_null(starts, "track_condition", pl.String()).fill_null("")
+    heavy = track_cond.is_in(["dead", "winter"])
+
+    frame = (
+        starts.select(
+            pl.col("race_id"),
+            is_active.alias("_act"),
+            _col_or_null(starts, "feat_conv_km_time", pl.Float64()).alias("_t_rec"),
+            _col_or_null(starts, "feat_conv_record_time", pl.Float64()).alias("_t_car"),
+            _col_or_null(starts, "feat_handicap_penalty_sec", pl.Float64())
+            .fill_null(0.0)
+            .alias("handicap_sec"),
+            _col_or_null(starts, "horse_life_wins", pl.Int64()).fill_null(0).alias("_lw"),
+            is_auto.alias("_auto"),
+            is_spartrappa.alias("_spartrappa"),
+            post.alias("_post"),
+            (_col_or_null(starts, "feat_first_barefoot_all", pl.Float64()).fill_null(0.0) == 1.0)
+            .cast(pl.Float64)
+            .alias("first_bf_all"),
+            bf_all.cast(pl.Float64).alias("bf_all"),
+            bf_back.cast(pl.Float64).alias("bf_back"),
+            (heavy & bf_all).cast(pl.Float64).alias("heavy_bf"),
+            _col_or_null(starts, "feat_poor_last_race", pl.Float64())
+            .fill_null(0.0)
+            .alias("poor_last"),
+            (_col_or_null(starts, "feat_days_since_last_race", pl.Float64()) >= cfg.layoff_days)
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("layoff"),
+            _col_or_null(starts, "feat_trainer_changed", pl.Float64())
+            .fill_null(0.0)
+            .alias("new_trainer"),
+            _col_or_null(starts, "feat_won_last_race", pl.Float64())
+            .fill_null(0.0)
+            .alias("won_last"),
+            _col_or_null(starts, "feat_log_start_points", pl.Float64()).alias("_sp"),
+            _col_or_null(starts, "feat_driver_stat_win_rate", pl.Float64())
+            .fill_null(0.08)
+            .alias("drv_wr"),
+            _col_or_null(starts, "feat_trainer_stat_win_rate", pl.Float64())
+            .fill_null(0.08)
+            .alias("trn_wr"),
+            _col_or_null(starts, "feat_horse_money_zscore", pl.Float64())
+            .fill_null(0.0)
+            .alias("money_z"),
+            _col_or_null(starts, "feat_recent_win_rate", pl.Float64())
+            .fill_null(0.08)
+            .alias("rec_wr"),
+            _col_or_null(starts, "feat_recent_top3_rate", pl.Float64())
+            .fill_null(0.25)
+            .alias("rec_t3"),
+            _col_or_null(starts, "feat_horse_gallop_rate", pl.Float64())
+            .fill_null(0.15)
+            .alias("gallop"),
+            _col_or_null(starts, "feat_is_mare", pl.Float64()).fill_null(0.0).alias("is_mare"),
+            _col_or_null(starts, "feat_horse_age", pl.Float64()).fill_null(5.0).alias("age"),
+            _col_or_null(starts, "feat_american_sulky", pl.Float64())
+            .fill_null(0.0)
+            .alias("am_sulky"),
+        )
+        .with_columns(
+            pl.col("_t_rec").filter(pl.col("_act")).median().over("race_id").alias("_mrec"),
+            pl.col("_t_car").filter(pl.col("_act")).median().over("race_id").alias("_mcar"),
+            pl.col("_lw").filter(pl.col("_act")).max().over("race_id").alias("_mlw"),
+            pl.col("_sp").filter(pl.col("_act")).mean().over("race_id").alias("_spm"),
+            pl.col("_sp").filter(pl.col("_act")).std().over("race_id").alias("_sps"),
+            (~(pl.col("is_mare") == 1.0))
+            .filter(pl.col("_act"))
+            .any()
+            .over("race_id")
+            .alias("_open"),
+        )
+        .with_columns(
+            (pl.col("_t_rec") - pl.col("_mrec"))
+            .clip(-5.0, 5.0)
+            .fill_null(0.0)
+            .alias("conv_km_rel"),
+            (pl.col("_t_car") - pl.col("_mcar"))
+            .clip(-5.0, 5.0)
+            .fill_null(0.0)
+            .alias("conv_rec_rel"),
+            ((pl.col("_mlw") > 0) & (pl.col("_lw") == pl.col("_mlw")))
+            .cast(pl.Float64)
+            .alias("most_wins"),
+            (pl.col("_auto") & pl.col("_post").is_in([4, 5]))
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("auto_4_5"),
+            (pl.col("_auto") & (~pl.col("_spartrappa")) & (pl.col("_post") >= 9))
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("auto_back"),
+            (pl.col("_auto") & pl.col("_spartrappa") & (pl.col("_post") >= 9))
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("spartrappa_back"),
+            ((~pl.col("_auto")) & pl.col("_post").is_in([1, 6]))
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("volte_1_6"),
+            pl.when(pl.col("_sps").is_finite() & (pl.col("_sps") > 1e-8))
+            .then(((pl.col("_sp") - pl.col("_spm")) / pl.col("_sps")).clip(-2.0, 2.0))
+            .otherwise(0.0)
+            .fill_null(0.0)
+            .alias("sp_z"),
+            (
+                (pl.col("is_mare") == 1.0)
+                & pl.col("_open").fill_null(False)
+                & (pl.col("handicap_sec") == 0.0)
+                & (pl.col("money_z") > 0.5)
+            )
+            .cast(pl.Float64)
+            .alias("overqual_mare"),
+        )
+    )
+    return (
+        frame.select([pl.col(c).fill_nan(0.0).fill_null(0.0) for c in _COMPONENT_COLUMNS])
+        .to_numpy()
+        .astype(np.float64)
+    )
+
+
+def _learned_adjusted_times(
+    starts: pl.DataFrame,
+    cfg: TimeModelConfig,
+    raw_weights: np.ndarray,
+    time_scale: float,
+) -> np.ndarray:
+    """Project learned utilities back onto each race's median km-time scale (in seconds)."""
+    x_mat = _extract_component_matrix(starts, cfg)
+    logits = x_mat @ raw_weights
+    is_active = ~pl.col("scratched").fill_null(False)
+    base_2140 = pl.coalesce(
+        _col_or_null(starts, "feat_conv_km_time", pl.Float64()),
+        _col_or_null(starts, "feat_conv_record_time", pl.Float64()),
+    )
+    race_med = (
+        starts.select(
+            pl.col("race_id"),
+            is_active.alias("_act"),
+            base_2140.alias("_b"),
+            pl.Series("_logit", logits),
+            pl.Series("_to_race", _to_race_offset(starts)),
+        )
+        .with_columns(
+            pl.col("_b")
+            .filter(pl.col("_act"))
+            .median()
+            .over("race_id")
+            .fill_null(75.0)
+            .alias("_med_b"),
+            pl.col("_logit")
+            .filter(pl.col("_act"))
+            .mean()
+            .over("race_id")
+            .fill_null(0.0)
+            .alias("_mean_l"),
+        )
+        .select(
+            (
+                pl.col("_med_b")
+                + pl.col("_to_race")
+                - (pl.col("_logit") - pl.col("_mean_l")) / time_scale
+            ).alias("_adj")
+        )
+    )
+    return race_med["_adj"].to_numpy().astype(np.float64)
+
+
 def _compute_adjusted_times(starts: pl.DataFrame, cfg: TimeModelConfig) -> pl.Series:
     """Compute adjusted kilometer time projected to each race's distance and start method."""
     is_active = ~pl.col("scratched").fill_null(False)
     is_auto = _col_or_null(starts, "feat_is_auto_start", pl.Float64()).fill_null(0.0) == 1.0
+    is_spartrappa = _col_or_null(starts, "feat_is_spartrappa", pl.Float64()).fill_null(0.0) == 1.0
     post = _col_or_null(starts, "post_position", pl.Int64())
 
     # Convert 2140m-auto baseline back to today's race distance & start method for readability.
@@ -203,6 +495,7 @@ def _compute_adjusted_times(starts: pl.DataFrame, cfg: TimeModelConfig) -> pl.Se
             pl.Series("_to_race", to_race_offset),
             life_wins.alias("_life_wins"),
             is_auto.alias("_is_auto"),
+            is_spartrappa.alias("_is_spartrappa"),
             post.alias("_post"),
             barefoot_all.alias("_bf_all"),
             barefoot_back.alias("_bf_back"),
@@ -238,6 +531,8 @@ def _compute_adjusted_times(starts: pl.DataFrame, cfg: TimeModelConfig) -> pl.Se
             .alias("_adj_wins"),
             pl.when(pl.col("_is_auto") & pl.col("_post").is_in([4, 5]))
             .then(cfg.auto_prime_post_deduction)
+            .when(pl.col("_is_auto") & pl.col("_is_spartrappa") & (pl.col("_post") >= 9))
+            .then(cfg.spartrappa_back_row_adjustment)
             .when(pl.col("_is_auto") & (pl.col("_post") >= 9))
             .then(cfg.auto_back_row_penalty)
             .when((~pl.col("_is_auto")) & pl.col("_post").is_in([1, 6]))

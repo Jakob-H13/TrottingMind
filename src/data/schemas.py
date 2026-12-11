@@ -324,6 +324,11 @@ class RaceData(AtgBaseModel):
         digits = match.group(1).replace(".", "")
         return int(digits) if digits.isdigit() else None
 
+    def is_spartrappa(self) -> bool:
+        """Return ``True`` when the race name or terms indicate a spårtrappa."""
+        text = " ".join(part for part in (self.name or "", *self.terms) if part).casefold()
+        return "spårtrappa" in text
+
 
 class GameResponse(AtgBaseModel):
     """Response from ``/games/{game_id}``."""
