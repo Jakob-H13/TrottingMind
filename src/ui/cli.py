@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 from typing import Annotated
@@ -11,8 +13,11 @@ import typer
 
 from src import __version__
 from src.data import AtgApiClient, RaceDataStore, RawJsonCache, ingest_date_range
+from src.features import FeatureConfig, build_features
 from src.models import (
     BetDistributionBaseline,
+    ConditionalLogitModel,
+    LightGBMRankingModel,
     MarketOddsBaseline,
     RaceRankingModel,
     SplitConfig,
@@ -162,20 +167,30 @@ def run_baseline_backtest(
             help="Valfritt antal historiska dagar bakåt i träningsfönstret.",
         ),
     ] = None,
+    include_ml: Annotated[
+        bool,
+        typer.Option(
+            "--include-ml",
+            help="Bygg läckagefria features och utvärdera även Conditional Logit och LightGBM.",
+        ),
+    ] = False,
     data_dir: Annotated[
         Path,
         typer.Option("--data-dir", help="Rotmapp för bearbetad Parquet-data."),
     ] = Path("data"),
 ) -> None:
-    """Kör kronologisk backtest för baselinemodellerna på lokal Parquet-data."""
+    """Kör kronologisk backtest för baselinemodeller (och valfritt ML-modeller)."""
     store = RaceDataStore(data_dir / "processed")
     starts = store.load_starts()
     if starts.height == 0:
         typer.echo("Ingen lokal data hittades. Kör 'trottingmind ingest history' först.")
         raise typer.Exit(code=1)
 
+    dataset = (
+        build_features(starts, store.load_races(), config=FeatureConfig()) if include_ml else starts
+    )
     split = chronological_split(
-        starts,
+        dataset,
         SplitConfig(
             train_end_date=date.fromisoformat(train_end),
             val_end_date=date.fromisoformat(eval_end),
@@ -188,6 +203,8 @@ def run_baseline_backtest(
         BetDistributionBaseline(),
         UniformBaseline(),
     ]
+    if include_ml:
+        models.extend([ConditionalLogitModel(), LightGBMRankingModel(random_state=42)])
     results = compare_models(models, split.train, split.validation)
 
     typer.echo(
@@ -283,6 +300,15 @@ def run_system_backtest(
             f"| snitt rätt: {sys_metrics.avg_legs_correct:.2f}/{game_config.num_legs} "
             f"| snittinsats: {sys_metrics.avg_stake_sek:.1f} kr"
         )
+
+
+@app.command("ui")
+def launch_ui() -> None:
+    """Starta TrottingMinds webbgränssnitt i Streamlit."""
+    app_path = Path(__file__).with_name("app.py")
+    raise typer.Exit(
+        code=subprocess.call([sys.executable, "-m", "streamlit", "run", str(app_path)])
+    )
 
 
 if __name__ == "__main__":

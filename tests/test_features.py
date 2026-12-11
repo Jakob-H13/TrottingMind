@@ -1,0 +1,180 @@
+"""Tests for leakage-free feature engineering and configurable lookback windows."""
+
+from __future__ import annotations
+
+import polars as pl
+import pytest
+
+from src.features import FEATURE_COLUMNS, FeatureConfig, build_features
+
+
+def _sample_multi_day_starts() -> pl.DataFrame:
+    return pl.DataFrame(
+        [
+            # Day 1 (2025-10-01): horse 100 wins
+            {
+                "race_id": "2025-10-01_14_1",
+                "race_date": "2025-10-01",
+                "start_number": 1,
+                "post_position": 1,
+                "distance": 2140,
+                "scratched": False,
+                "horse_id": 100,
+                "horse_age": 4,
+                "horse_money_sek": 200000,
+                "horse_record_seconds": 73.0,
+                "front_shoe": False,
+                "front_shoe_changed": True,
+                "back_shoe": True,
+                "back_shoe_changed": False,
+                "sulky_type_code": "AM",
+                "sulky_type_changed": False,
+                "driver_id": 10,
+                "trainer_id": 20,
+                "win_odds": 2.5,
+                "bet_distribution_pct": 45.0,
+                "place": 1,
+                "km_time_seconds": 72.5,
+                "galloped": False,
+                "is_winner": True,
+            },
+            {
+                "race_id": "2025-10-01_14_1",
+                "race_date": "2025-10-01",
+                "start_number": 2,
+                "post_position": 2,
+                "distance": 2160,
+                "scratched": False,
+                "horse_id": 200,
+                "horse_age": 5,
+                "horse_money_sek": 400000,
+                "horse_record_seconds": 74.0,
+                "front_shoe": True,
+                "front_shoe_changed": False,
+                "back_shoe": True,
+                "back_shoe_changed": False,
+                "sulky_type_code": "VA",
+                "sulky_type_changed": False,
+                "driver_id": 11,
+                "trainer_id": 21,
+                "win_odds": 4.0,
+                "bet_distribution_pct": 25.0,
+                "place": 2,
+                "km_time_seconds": 73.1,
+                "galloped": False,
+                "is_winner": False,
+            },
+            # Day 2 (2025-10-20): horse 100 runs again (loses, gallops)
+            {
+                "race_id": "2025-10-20_14_1",
+                "race_date": "2025-10-20",
+                "start_number": 1,
+                "post_position": 3,
+                "distance": 2140,
+                "scratched": False,
+                "horse_id": 100,
+                "horse_age": 4,
+                "horse_money_sek": 300000,
+                "horse_record_seconds": 72.5,
+                "front_shoe": False,
+                "front_shoe_changed": False,
+                "back_shoe": False,
+                "back_shoe_changed": True,
+                "sulky_type_code": "AM",
+                "sulky_type_changed": False,
+                "driver_id": 10,
+                "trainer_id": 20,
+                "win_odds": 3.0,
+                "bet_distribution_pct": 35.0,
+                "place": 0,
+                "km_time_seconds": None,
+                "galloped": True,
+                "is_winner": False,
+            },
+            # Day 3 (2025-11-15): horse 100 runs a third time
+            {
+                "race_id": "2025-11-15_14_1",
+                "race_date": "2025-11-15",
+                "start_number": 1,
+                "post_position": 2,
+                "distance": 2140,
+                "scratched": False,
+                "horse_id": 100,
+                "horse_age": 4,
+                "horse_money_sek": 300000,
+                "horse_record_seconds": 72.5,
+                "front_shoe": False,
+                "front_shoe_changed": False,
+                "back_shoe": False,
+                "back_shoe_changed": False,
+                "sulky_type_code": "AM",
+                "sulky_type_changed": False,
+                "driver_id": 10,
+                "trainer_id": 20,
+                "win_odds": 2.2,
+                "bet_distribution_pct": 50.0,
+                "place": 1,
+                "km_time_seconds": 72.0,
+                "galloped": False,
+                "is_winner": True,
+            },
+        ]
+    )
+
+
+def test_build_features_has_zero_future_or_same_day_leakage() -> None:
+    base = _sample_multi_day_starts()
+    feats_base = build_features(base)
+
+    # Flip outcomes on Day 2 and Day 3: Day 1 and Day 2 pre-race features for Day 1/Day 2
+    # must remain identical (Day 2's own flipped result cannot leak into Day 2's features!).
+    mutated = base.with_columns(
+        pl.when(pl.col("race_date") >= "2025-10-20")
+        .then(~pl.col("is_winner"))
+        .otherwise(pl.col("is_winner"))
+        .alias("is_winner"),
+        pl.when(pl.col("race_date") >= "2025-10-20")
+        .then(pl.lit(1))
+        .otherwise(pl.col("place"))
+        .alias("place"),
+        pl.when(pl.col("race_date") >= "2025-10-20")
+        .then(pl.lit(False))
+        .otherwise(pl.col("galloped"))
+        .alias("galloped"),
+    )
+    feats_mutated = build_features(mutated)
+
+    for day in ("2025-10-01", "2025-10-20"):
+        a = feats_base.filter(pl.col("race_date") == day).select(list(FEATURE_COLUMNS))
+        b = feats_mutated.filter(pl.col("race_date") == day).select(list(FEATURE_COLUMNS))
+        assert a.equals(b), f"Feature leakage detected on {day}"
+
+
+def test_configurable_lookback_windows_change_historical_features() -> None:
+    df = _sample_multi_day_starts()
+
+    # 30-day lookback on 2025-11-15: only 2025-10-20 (26 days ago) is in window (1 start).
+    short_window = build_features(df, config=FeatureConfig(horse_lookback_days=30))
+    # 60-day lookback on 2025-11-15: both 2025-10-01 and 2025-10-20 are in window (2 starts).
+    long_window = build_features(df, config=FeatureConfig(horse_lookback_days=60))
+
+    short_row = short_window.filter(pl.col("race_date") == "2025-11-15").to_dicts()[0]
+    long_row = long_window.filter(pl.col("race_date") == "2025-11-15").to_dicts()[0]
+
+    assert short_row["feat_horse_prior_starts"] == pytest.approx(1.0)
+    assert long_row["feat_horse_prior_starts"] == pytest.approx(2.0)
+    assert long_row["feat_horse_win_rate"] > short_row["feat_horse_win_rate"]
+    assert short_row["feat_days_since_last_race"] == pytest.approx(26.0)
+
+
+def test_prerace_equipment_and_distance_handicap_features() -> None:
+    df = _sample_multi_day_starts()
+    feats = build_features(df)
+    day1 = feats.filter(pl.col("race_date") == "2025-10-01").sort("start_number").to_dicts()
+
+    assert day1[0]["feat_distance_handicap"] == pytest.approx(0.0)
+    assert day1[1]["feat_distance_handicap"] == pytest.approx(20.0)
+    assert day1[0]["feat_barefoot_front"] == pytest.approx(1.0)
+    assert day1[0]["feat_shoe_changed"] == pytest.approx(1.0)
+    assert day1[0]["feat_american_sulky"] == pytest.approx(1.0)
+    assert day1[1]["feat_american_sulky"] == pytest.approx(0.0)
