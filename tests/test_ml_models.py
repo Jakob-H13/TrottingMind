@@ -184,3 +184,37 @@ def test_segmented_temperature_calibrator_improves_overconfident_logits() -> Non
     assert cal.global_temperature_ > 1.5
     calibrated = cal.apply(ordered, raw_logits)
     assert segments.mean_log_loss(calibrated, targets) < segments.mean_log_loss(raw_logits, targets)
+
+
+def test_gallop_submodel_excludes_unreported_countries_and_top3_submodel_outputs_oof() -> None:
+    from src.models.submodels import AuxiliarySubmodelSuite, GallopRiskSubmodel
+
+    df = _synthetic_races_dataset(num_races=90, seed=55)
+    # Mark half the races as FR with unreported (all-False) gallops, half as SE with real gallops.
+    race_ids = df["race_id"].unique().sort().to_list()
+    fr_races = set(race_ids[::2])
+    mixed = df.with_columns(
+        pl.when(pl.col("race_id").is_in(fr_races))
+        .then(pl.lit("FR"))
+        .otherwise(pl.lit("SE"))
+        .alias("track_country"),
+        pl.when(pl.col("race_id").is_in(fr_races))
+        .then(pl.lit(False))
+        .otherwise(pl.col("galloped"))
+        .alias("galloped"),
+    )
+
+    se_only = mixed.filter(pl.col("track_country") == "SE")
+    g_mixed = GallopRiskSubmodel(random_state=42, n_estimators=20, min_child_samples=10).fit(mixed)
+    g_se = GallopRiskSubmodel(random_state=42, n_estimators=20, min_child_samples=10).fit(se_only)
+    # Unreported FR rows must be excluded so base rate matches SE-only training.
+    assert g_mixed._base_rate == pytest.approx(g_se._base_rate)
+
+    suite = AuxiliarySubmodelSuite(n_oof_folds=3, random_state=42)
+    enriched = suite.fit_transform_oof(mixed)
+    assert "sub_top3_prob" in enriched.columns
+    assert "sub_top3_prob_rel" in enriched.columns
+    valid_top3 = enriched["sub_top3_prob"].drop_nulls().drop_nans().to_numpy()
+    assert valid_top3.size > 0
+    assert float(np.min(valid_top3)) > 0.0
+    assert float(np.max(valid_top3)) < 1.0

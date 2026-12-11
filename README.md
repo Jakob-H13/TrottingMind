@@ -25,8 +25,8 @@ uv sync
 
 The ML pipeline follows a two-stage Benter architecture built on dynamic Glicko-style
 strength ratings (horse, driver, trainer) and out-of-fold auxiliary outcome submodels
-(gallop risk and expected clean speed), followed by segmented softmax temperature
-calibration:
+(gallop risk, expected clean speed, and top-3 finish probability), followed by segmented
+softmax temperature calibration:
 
 - `benter`: combines the pure fundamental model (`market="none"`) with the pre-deadline
   marking-bet distribution (*streckfördelning*) via a chronological out-of-fold

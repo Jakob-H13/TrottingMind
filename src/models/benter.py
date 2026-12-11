@@ -92,9 +92,11 @@ class BenterRankingModel:
         submodels: AuxiliarySubmodelSuite | None = None
         enriched = completed
         if self.use_submodels:
+            # Use one extra fold for inner submodels so outer OOF fold 0 already has
+            # non-null submodel predictions in its training slice.
             submodels = AuxiliarySubmodelSuite(
                 feature_cols=self._requested_features,
-                n_oof_folds=self.n_oof_folds,
+                n_oof_folds=self.n_oof_folds + 1,
                 random_state=self.random_state,
             )
             enriched = submodels.fit_transform_oof(completed)
