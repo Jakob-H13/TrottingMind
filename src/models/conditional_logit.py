@@ -25,7 +25,7 @@ class ConditionalLogitModel:
         self,
         *,
         feature_cols: Sequence[str] | None = None,
-        l2_reg: float = 0.25,
+        l2_reg: float = 0.005,
         calibrate: bool = True,
         calibration_val_fraction: float = 0.2,
         name: str = "conditional_logit",

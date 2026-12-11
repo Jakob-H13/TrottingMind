@@ -20,10 +20,30 @@ class UniformBaseline:
         return normalize_race_probabilities(scored, "_raw_score").drop("_raw_score")
 
 
+def _implied_odds_expr(
+    starts: pl.DataFrame,
+    odds_col: str,
+    fallback_col: str | None = "final_odds",
+) -> pl.Expr:
+    """Return ``1 / odds`` using ``odds_col`` with optional fallback to ``final_odds``."""
+    primary_valid = pl.col(odds_col).is_finite() & (pl.col(odds_col) > 0.0)
+    if fallback_col is not None and fallback_col != odds_col and fallback_col in starts.columns:
+        fallback_valid = pl.col(fallback_col).is_finite() & (pl.col(fallback_col) > 0.0)
+        return (
+            pl.when(primary_valid)
+            .then(1.0 / pl.col(odds_col).cast(pl.Float64))
+            .when(fallback_valid)
+            .then(1.0 / pl.col(fallback_col).cast(pl.Float64))
+            .otherwise(0.0)
+        )
+    return pl.when(primary_valid).then(1.0 / pl.col(odds_col).cast(pl.Float64)).otherwise(0.0)
+
+
 class MarketOddsBaseline:
     """Baseline deriving implied win probabilities from win odds (``1 / odds``).
 
     Normalizing ``1 / odds`` within each race removes the bookmaker overround.
+    Falls back to ``final_odds`` when ``win_odds`` is missing (e.g. non-pool races).
     """
 
     def __init__(self, *, odds_col: str = "win_odds", name: str = "market_odds") -> None:
@@ -34,11 +54,7 @@ class MarketOddsBaseline:
         return self
 
     def predict_proba(self, starts: pl.DataFrame) -> pl.DataFrame:
-        implied = (
-            pl.when(pl.col(self.odds_col).is_finite() & (pl.col(self.odds_col) > 0.0))
-            .then(1.0 / pl.col(self.odds_col).cast(pl.Float64))
-            .otherwise(0.0)
-        )
+        implied = _implied_odds_expr(starts, self.odds_col)
         scored = starts.with_columns(implied.alias("_raw_score"))
         return normalize_race_probabilities(scored, "_raw_score").drop("_raw_score")
 
@@ -47,7 +63,7 @@ class BetDistributionBaseline:
     """Baseline using pool bet distribution (``bet_distribution_pct``).
 
     When a race has no marking-bet distribution (e.g. non-pool trotting races),
-    optionally falls back to ``1 / win_odds`` before uniform.
+    optionally falls back to ``1 / win_odds`` (or ``1 / final_odds``) before uniform.
     """
 
     def __init__(
@@ -77,13 +93,7 @@ class BetDistributionBaseline:
             scored = starts.with_columns(dist_score.alias("_raw_score"))
             return normalize_race_probabilities(scored, "_raw_score").drop("_raw_score")
 
-        odds_score = (
-            pl.when(
-                pl.col(self.fallback_odds_col).is_finite() & (pl.col(self.fallback_odds_col) > 0.0)
-            )
-            .then(1.0 / pl.col(self.fallback_odds_col).cast(pl.Float64))
-            .otherwise(0.0)
-        )
+        odds_score = _implied_odds_expr(starts, self.fallback_odds_col)
         scored = (
             starts.with_columns(
                 dist_score.alias("_dist_score"),

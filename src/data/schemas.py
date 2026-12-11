@@ -190,11 +190,22 @@ class RaceStart(AtgBaseModel):
     pools: dict[str, StartPool] = Field(default_factory=dict)
 
     def win_odds(self) -> float | None:
-        """Return decimal win odds from the vinnare pool when > 0."""
+        """Return decimal win odds from the vinnare pool, falling back to ``result.final_odds``.
+
+        Non-pool races fetched via ``/races/{race_id}`` omit ``pools`` on each start and
+        report closing pre-race win odds in ``result.finalOdds`` instead.
+        """
         pool = self.pools.get("vinnare")
-        if pool is None or pool.odds is None or pool.odds <= 0:
-            return None
-        return round(pool.odds / 100.0, 2)
+        if pool is not None and pool.odds is not None and pool.odds > 0:
+            return round(pool.odds / 100.0, 2)
+        if (
+            not (self.scratched or self.out)
+            and self.result is not None
+            and self.result.final_odds is not None
+            and self.result.final_odds > 0
+        ):
+            return round(self.result.final_odds, 2)
+        return None
 
     def place_odds(self) -> tuple[float | None, float | None]:
         """Return ``(min_odds, max_odds)`` from the plats pool when > 0."""

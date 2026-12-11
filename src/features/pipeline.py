@@ -102,10 +102,20 @@ def _add_prerace_features(starts: pl.DataFrame) -> pl.DataFrame:
     """Add market, draw, race-context, and equipment features known before post time."""
     is_active = ~pl.col("scratched").fill_null(False)
 
-    # Normalized implied win probability from win_odds (fallback to uniform over active starters).
+    # Normalized implied win probability from win_odds (falling back to final_odds for
+    # non-pool /races/{id} rows stored before schema fallback, then uniform over active starters).
+    effective_odds = (
+        pl.when(pl.col("win_odds").is_finite() & (pl.col("win_odds") > 0.0))
+        .then(pl.col("win_odds").cast(pl.Float64))
+        .when(pl.col("final_odds").is_finite() & (pl.col("final_odds") > 0.0))
+        .then(pl.col("final_odds").cast(pl.Float64))
+        .otherwise(None)
+        if "final_odds" in starts.columns
+        else pl.col("win_odds").cast(pl.Float64)
+    )
     raw_implied = (
-        pl.when(is_active & pl.col("win_odds").is_finite() & (pl.col("win_odds") > 0.0))
-        .then(1.0 / pl.col("win_odds").cast(pl.Float64))
+        pl.when(is_active & effective_odds.is_finite() & (effective_odds > 0.0))
+        .then(1.0 / effective_odds)
         .otherwise(0.0)
     )
     raw_bet_dist = (

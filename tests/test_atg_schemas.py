@@ -108,3 +108,19 @@ def test_race_and_start_schema_parsing() -> None:
 def test_first_prize_returns_none_when_missing_or_unparseable() -> None:
     race = RaceData(id="r1", date="2025-11-15", number=1, prize="No purse text")
     assert race.first_prize_sek() is None
+
+
+def test_win_odds_falls_back_to_final_odds_when_pools_omitted() -> None:
+    race = RaceData.model_validate(
+        {
+            "id": "2026-01-01_63_1",
+            "date": "2026-01-01",
+            "number": 1,
+            "starts": [
+                {"number": 1, "result": {"place": 1, "finalOdds": 4.75}},
+                {"number": 2, "scratched": True, "result": {"finalOdds": 9.5}},
+            ],
+        }
+    )
+    assert race.starts[0].win_odds() == 4.75
+    assert race.starts[1].win_odds() is None
