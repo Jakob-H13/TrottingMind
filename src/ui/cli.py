@@ -27,9 +27,13 @@ from src.models import (
     create_ranking_models,
 )
 from src.systems import (
+    DEFAULT_EV_WEIGHT,
     DEFAULT_MAX_COUPONS,
+    OBJECTIVE_MODES,
     OPTIMIZATION_STRATEGIES,
+    ObjectiveMode,
     OptimizationStrategy,
+    SystemConstraints,
     attach_race_order_metadata,
     backtest_system_builder,
     get_game_type_config,
@@ -273,6 +277,28 @@ def run_system_backtest(
         int,
         typer.Option("--max-coupons", help="Max antal kuponger för strategin multi_coupon."),
     ] = DEFAULT_MAX_COUPONS,
+    objective: Annotated[
+        str,
+        typer.Option(
+            "--objective",
+            help=(
+                "Målfunktion: hit_prob (träffchans), ev (spelvärde mot streck) "
+                "eller tiered (vinstgrupper)."
+            ),
+        ),
+    ] = "hit_prob",
+    ev_weight: Annotated[
+        float,
+        typer.Option("--ev-weight", help="Vikt på spelvärde (övervärde) vid --objective ev."),
+    ] = DEFAULT_EV_WEIGHT,
+    min_bankers: Annotated[
+        int,
+        typer.Option("--min-bankers", help="Minsta antal spikar i systemet."),
+    ] = 0,
+    max_bankers: Annotated[
+        int | None,
+        typer.Option("--max-bankers", help="Högsta antal spikar i systemet."),
+    ] = None,
     include_ml: Annotated[
         bool,
         typer.Option(
@@ -293,6 +319,14 @@ def run_system_backtest(
         typer.echo(f"Ogiltig strategi. Välj någon av: {', '.join(OPTIMIZATION_STRATEGIES)}.")
         raise typer.Exit(code=1)
 
+    typed_objective: ObjectiveMode | None = next(
+        (o for o in OBJECTIVE_MODES if o == objective), None
+    )
+    if typed_objective is None:
+        typer.echo(f"Ogiltig målfunktion. Välj någon av: {', '.join(OBJECTIVE_MODES)}.")
+        raise typer.Exit(code=1)
+
+    constraints = SystemConstraints(min_bankers=min_bankers, max_bankers=max_bankers)
     game_config = get_game_type_config(game_type)
     store = RaceDataStore(data_dir / "processed")
     starts = store.load_starts()
@@ -316,7 +350,7 @@ def run_system_backtest(
 
     typer.echo(
         f"System-backtest {game_config.name} (max insats {max_stake:.0f} kr, "
-        f"strategi: {typed_strategy}):"
+        f"strategi: {typed_strategy}, mål: {typed_objective}):"
     )
     for res in ranking_results:
         sys_metrics = backtest_system_builder(
@@ -325,6 +359,9 @@ def run_system_backtest(
             max_stake_sek=max_stake,
             strategy=typed_strategy,
             max_coupons=max_coupons,
+            constraints=constraints,
+            objective=typed_objective,
+            ev_weight=ev_weight,
         )
         if sys_metrics.num_games == 0:
             typer.echo(f"  {res.model_name:<30} | 0 kompletta {game_config.name}-omgångar")
