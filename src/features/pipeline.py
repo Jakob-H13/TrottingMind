@@ -85,7 +85,14 @@ def build_features(
     if races is not None and races.height > 0:
         race_cols = [
             col
-            for col in ("race_id", "first_prize_sek", "start_method")
+            for col in (
+                "race_id",
+                "first_prize_sek",
+                "start_method",
+                "scheduled_start_time",
+                "race_number",
+                "leg_number",
+            )
             if col in races.columns and (col == "race_id" or col not in df.columns)
         ]
         if len(race_cols) > 1:

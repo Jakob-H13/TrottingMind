@@ -93,6 +93,56 @@ class BettingSystem:
         return sum(1 for leg in self.legs if leg.num_selected == 1)
 
 
+def attach_race_order_metadata(
+    starts: pl.DataFrame,
+    races: pl.DataFrame | None,
+) -> pl.DataFrame:
+    """Attach ``leg_number``, ``scheduled_start_time``, and ``race_number`` from ``races``.
+
+    Preserves existing non-null ``leg_number`` values on ``starts`` while filling
+    nulls from ``races`` when available, so downstream ``legs_from_predictions``
+    can order multi-track games (e.g. V86) even on legacy data missing ``leg_number``.
+    """
+    if (
+        races is None
+        or races.height == 0
+        or starts.height == 0
+        or "race_id" not in starts.columns
+        or "race_id" not in races.columns
+    ):
+        return starts
+
+    has_starts_leg = "leg_number" in starts.columns
+    has_races_leg = "leg_number" in races.columns
+
+    join_cols: list[str] = [
+        col
+        for col in ("scheduled_start_time", "race_number")
+        if col in races.columns and col not in starts.columns
+    ]
+    if has_races_leg and not has_starts_leg:
+        join_cols.append("leg_number")
+
+    select_cols = ["race_id", *join_cols]
+    coalesce_leg = has_races_leg and has_starts_leg
+    if coalesce_leg:
+        select_cols.append("leg_number")
+
+    if len(select_cols) == 1:
+        return starts
+
+    meta = races.select(select_cols).unique(subset=["race_id"], keep="first")
+    if coalesce_leg:
+        meta = meta.rename({"leg_number": "_race_leg_number"})
+
+    enriched = starts.join(meta, on="race_id", how="left")
+    if coalesce_leg:
+        enriched = enriched.with_columns(
+            pl.coalesce([pl.col("leg_number"), pl.col("_race_leg_number")]).alias("leg_number")
+        ).drop("_race_leg_number")
+    return enriched
+
+
 def legs_from_predictions(predictions: pl.DataFrame) -> list[LegDistribution]:
     """Build ordered ``LegDistribution`` objects from a predictions DataFrame for one game.
 
