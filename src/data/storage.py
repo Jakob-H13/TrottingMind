@@ -103,6 +103,7 @@ STARTS_SCHEMA: dict[str, pl.DataType] = {
     "final_odds": pl.Float64(),
     "is_winner": pl.Boolean(),
     **{f"horse_{period}_{stat}": pl.Int64() for period in _HORSE_PERIODS for stat in _PERIOD_STATS},
+    "horse_start_points": pl.Int64(),
     "horse_last5_avg_odds": pl.Float64(),
     **{
         f"horse_record_{method}_{dist}_seconds": pl.Float64()
@@ -428,6 +429,7 @@ def _starts_to_rows(
                 **_period_columns("horse_life", life),
                 **_period_columns("horse_year", _year_stats(horse_years, race_year)),
                 **_period_columns("horse_prev_year", _year_stats(horse_years, race_year, -1)),
+                "horse_start_points": life.start_points if life else None,
                 "horse_last5_avg_odds": (
                     round(last_five.average_odds / 100.0, 2)
                     if last_five and last_five.average_odds

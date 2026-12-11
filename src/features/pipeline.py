@@ -122,6 +122,16 @@ RELATIVE_BASES: tuple[str, ...] = (
     "feat_days_since_last_race",
 )
 RELATIVE_FEATURES: tuple[str, ...] = tuple(f"{name}_rel" for name in RELATIVE_BASES)
+TIME_MODEL_FEATURES: tuple[str, ...] = (
+    "feat_conv_km_time",
+    "feat_conv_record_time",
+    "feat_handicap_penalty_sec",
+    "feat_log_start_points",
+    "feat_first_barefoot_all",
+    "feat_trainer_changed",
+    "feat_won_last_race",
+    "feat_poor_last_race",
+)
 
 _NON_MARKET_FEATURES: tuple[str, ...] = (
     *CONTEXT_FEATURES,
@@ -134,6 +144,7 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     *PRE_DEADLINE_CROWD_FEATURES,
     *_NON_MARKET_FEATURES,
     *RELATIVE_FEATURES,
+    *TIME_MODEL_FEATURES,
 )
 
 
@@ -217,12 +228,14 @@ _INPUT_COLUMNS: dict[str, pl.DataType] = {
     "km_time_seconds": pl.Float64(),
     "galloped": pl.Boolean(),
     "is_winner": pl.Boolean(),
+    "horse_start_points": pl.Int64(),
     "horse_last5_avg_odds": pl.Float64(),
     "horse_home_track_id": pl.Int64(),
     "driver_home_track_id": pl.Int64(),
     "first_prize_sek": pl.Int64(),
     "start_method": pl.String(),
     "track_id": pl.Int64(),
+    "track_condition": pl.String(),
     **{
         f"{entity}_{period}_{field}": pl.Int64()
         for entity, periods in (
@@ -239,6 +252,7 @@ _RACE_JOIN_COLUMNS: tuple[str, ...] = (
     "first_prize_sek",
     "start_method",
     "track_id",
+    "track_condition",
     "scheduled_start_time",
     "race_number",
     "leg_number",
@@ -247,6 +261,35 @@ _RACE_JOIN_COLUMNS: tuple[str, ...] = (
 _MAX_VALID_FINISH_ORDER = 30
 _MIN_KM_TIME_SECONDS = 55.0
 _MAX_KM_TIME_SECONDS = 200.0
+VOLTE_TO_AUTO_SECONDS = -0.6
+
+
+def distance_to_2140_offset(distance_m: float) -> float:
+    """Seconds added to a km-time at ``distance_m`` to convert it to a 2140m equivalent.
+
+    Uses standard Swedish trotting conversions (1640 = 2140 - 1.5, 2640 = 2140 + 1.0,
+    3140 = 2640 + 0.5) with piecewise linear interpolation between anchor distances.
+    """
+    if distance_m <= 1640.0:
+        return 1.5
+    if distance_m <= 2140.0:
+        return 1.5 * (2140.0 - distance_m) / 500.0
+    if distance_m <= 2640.0:
+        return -1.0 * (distance_m - 2140.0) / 500.0
+    if distance_m <= 3140.0:
+        return -1.0 - 0.5 * (distance_m - 2640.0) / 500.0
+    return -1.5
+
+
+def handicap_penalty_per_20m(race_distance_m: float) -> float:
+    """Extra km-time seconds required per 20m handicap at ``race_distance_m``."""
+    if race_distance_m < 1900.0:
+        return 0.9
+    if race_distance_m < 2400.0:
+        return 0.7
+    if race_distance_m < 2900.0:
+        return 0.6
+    return 0.5
 
 
 def build_features(
@@ -535,6 +578,11 @@ def _add_prerace_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.DataFr
             _log_earnings_per_start(_two_year_sum("horse", "earnings_sek"), recent_starts).alias(
                 "feat_recent_log_earnings_per_start"
             ),
+            pl.col("horse_start_points")
+            .cast(pl.Float64)
+            .clip(lower_bound=0.0)
+            .log1p()
+            .alias("feat_log_start_points"),
             pl.when(_positive(last5_odds))
             .then(last5_odds.log())
             .otherwise(None)
@@ -576,11 +624,14 @@ class _HorseStart:
     is_top3: int
     galloped: int
     km_time: float | None
+    conv_km_2140: float | None
     rel_km_time: float | None
     finish_pct: float
     log_implied: float | None
     market_resid: float
     driver_key: object
+    trainer_key: object
+    barefoot_all: bool | None
 
 
 class _RollingTally:
@@ -666,6 +717,22 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
     implied = indexed["_implied_prob"].to_list()
     is_auto = (indexed["start_method"] == "auto").fill_null(False).to_list()
     posts = indexed["post_position"].to_list()
+    distances = indexed["distance"].cast(pl.Float64).fill_null(2140.0).to_list()
+    race_distances = indexed["feat_race_distance"].cast(pl.Float64).fill_null(2140.0).to_list()
+    handicaps = indexed["feat_distance_handicap"].cast(pl.Float64).fill_null(0.0).to_list()
+    front_shoes = indexed["front_shoe"].to_list()
+    back_shoes = indexed["back_shoe"].to_list()
+
+    record_specs: tuple[tuple[str, float, bool], ...] = (
+        ("horse_record_auto_short_seconds", 1640.0, True),
+        ("horse_record_auto_medium_seconds", 2140.0, True),
+        ("horse_record_auto_long_seconds", 2640.0, True),
+        ("horse_record_volte_short_seconds", 1640.0, False),
+        ("horse_record_volte_medium_seconds", 2140.0, False),
+        ("horse_record_volte_long_seconds", 2640.0, False),
+    )
+    record_lists = [indexed[col].to_list() for col, _, _ in record_specs]
+    fallback_records = indexed["horse_record_seconds"].to_list()
 
     nan = float("nan")
     horse_prior_starts = np.zeros(n, dtype=np.float64)
@@ -679,6 +746,29 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
     horse_resid = np.zeros(n, dtype=np.float64)
     days_since_last = np.full(n, nan, dtype=np.float64)
     driver_changed = np.zeros(n, dtype=np.float64)
+    conv_km_time = np.full(n, nan, dtype=np.float64)
+    conv_record_time = np.full(n, nan, dtype=np.float64)
+    handicap_penalty_sec = np.zeros(n, dtype=np.float64)
+    first_barefoot_all = np.zeros(n, dtype=np.float64)
+    trainer_changed = np.zeros(n, dtype=np.float64)
+    won_last_race = np.zeros(n, dtype=np.float64)
+    poor_last_race = np.zeros(n, dtype=np.float64)
+
+    for row_i in range(n):
+        h_sec = (handicaps[row_i] / 20.0) * handicap_penalty_per_20m(race_distances[row_i])
+        handicap_penalty_sec[row_i] = h_sec
+        rec_candidates: list[float] = []
+        for rec_list, (_, rec_dist, rec_is_auto) in zip(record_lists, record_specs, strict=True):
+            val = rec_list[row_i]
+            if val is not None and _MIN_KM_TIME_SECONDS < val < _MAX_KM_TIME_SECONDS:
+                method_adj = 0.0 if rec_is_auto else VOLTE_TO_AUTO_SECONDS
+                rec_candidates.append(val + distance_to_2140_offset(rec_dist) + method_adj)
+        if rec_candidates:
+            conv_record_time[row_i] = min(rec_candidates) + h_sec
+        else:
+            fb = fallback_records[row_i]
+            if fb is not None and _MIN_KM_TIME_SECONDS < fb < _MAX_KM_TIME_SECONDS:
+                conv_record_time[row_i] = fb + h_sec
     person_out = {
         entity: (
             np.full(n, cfg.default_win_prior, dtype=np.float64),
@@ -757,6 +847,36 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
                     dkey = driver_keys[row_i]
                     if dkey is not None and last.driver_key is not None and dkey != last.driver_key:
                         driver_changed[row_i] = 1.0
+                    tkey = trainer_keys[row_i]
+                    if (
+                        tkey is not None
+                        and last.trainer_key is not None
+                        and tkey != last.trainer_key
+                    ):
+                        trainer_changed[row_i] = 1.0
+                    if last.is_winner == 1:
+                        won_last_race[row_i] = 1.0
+                    if (
+                        count >= 2
+                        and last.finish_pct >= 0.75
+                        and (sum(e.finish_pct for e in recent[:-1]) / (count - 1)) <= 0.40
+                    ):
+                        poor_last_race[row_i] = 1.0
+                    bf_now = front_shoes[row_i] is False and back_shoes[row_i] is False
+                    prior_bf = [e.barefoot_all for e in hist if e.barefoot_all is not None]
+                    if bf_now and prior_bf and not any(prior_bf):
+                        first_barefoot_all[row_i] = 1.0
+                    valid_conv = [
+                        e.conv_km_2140
+                        for e in recent
+                        if e.conv_km_2140 is not None and e.conv_km_2140 == e.conv_km_2140
+                    ]
+                    if valid_conv:
+                        weights = [1.4**j for j in range(len(valid_conv))]
+                        wavg = sum(v * w for v, w in zip(valid_conv, weights, strict=True)) / sum(
+                            weights
+                        )
+                        conv_km_time[row_i] = wavg + handicap_penalty_sec[row_i]
 
             for entity in ("driver", "trainer"):
                 key = person_keys[entity][row_i]
@@ -804,18 +924,34 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
                     if finish is not None and 1 <= int(finish) <= _MAX_VALID_FINISH_ORDER
                     else 1.0
                 )
+                km_val = km_times[row_i]
+                conv_2140 = (
+                    km_val
+                    + distance_to_2140_offset(distances[row_i])
+                    + (0.0 if is_auto[row_i] else VOLTE_TO_AUTO_SECONDS)
+                    if km_val is not None
+                    else None
+                )
+                bf_reported = front_shoes[row_i] is not None and back_shoes[row_i] is not None
                 horse_hist[hkey].append(
                     _HorseStart(
                         race_date=current_day,
                         is_winner=won,
                         is_top3=top3,
                         galloped=1 if bool(gallopeds[row_i]) else 0,
-                        km_time=km_times[row_i],
+                        km_time=km_val,
+                        conv_km_2140=conv_2140,
                         rel_km_time=rel_km_times[row_i],
                         finish_pct=finish_pct,
                         log_implied=float(np.log(max(prob, 1e-6))) if prob is not None else None,
                         market_resid=resid,
                         driver_key=driver_keys[row_i],
+                        trainer_key=trainer_keys[row_i],
+                        barefoot_all=(
+                            (front_shoes[row_i] is False and back_shoes[row_i] is False)
+                            if bf_reported
+                            else None
+                        ),
                     )
                 )
             for entity in ("driver", "trainer"):
@@ -854,6 +990,13 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
         pl.Series("feat_trainer_market_resid", person_out["trainer"][2]),
         pl.Series("feat_post_win_rate", post_win_rate),
         pl.Series("feat_post_market_resid", post_resid),
+        nullable("feat_conv_km_time", conv_km_time),
+        nullable("feat_conv_record_time", conv_record_time),
+        pl.Series("feat_handicap_penalty_sec", handicap_penalty_sec),
+        pl.Series("feat_first_barefoot_all", first_barefoot_all),
+        pl.Series("feat_trainer_changed", trainer_changed),
+        pl.Series("feat_won_last_race", won_last_race),
+        pl.Series("feat_poor_last_race", poor_last_race),
     )
     return with_hist.sort("_orig_idx").drop(["_orig_idx", "_km", "_rel_km", "_n_active"])
 

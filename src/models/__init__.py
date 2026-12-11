@@ -21,6 +21,7 @@ from src.models.registry import (
     create_ranking_model,
     create_ranking_models,
 )
+from src.models.time_handicap import TimeHandicapModel, TimeModelConfig
 
 __all__ = [
     "BASELINE_MODEL_NAMES",
@@ -36,6 +37,8 @@ __all__ = [
     "RaceRankingModel",
     "RankingMetrics",
     "SplitConfig",
+    "TimeHandicapModel",
+    "TimeModelConfig",
     "UniformBaseline",
     "chronological_split",
     "compare_models",

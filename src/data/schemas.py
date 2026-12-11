@@ -101,6 +101,7 @@ class PeriodStatistics(AtgBaseModel):
     earnings: int | None = None
     placement: dict[str, int] = Field(default_factory=dict)
     records: list[HorseRecord] = Field(default_factory=list)
+    start_points: int | None = Field(default=None, alias="startPoints")
 
     def placed(self, position: int) -> int | None:
         """Return the number of finishes in ``position`` (1, 2, or 3) when reported."""

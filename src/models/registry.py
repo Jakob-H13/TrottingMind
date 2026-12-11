@@ -8,6 +8,7 @@ from src.models.base import RaceRankingModel
 from src.models.baselines import BetDistributionBaseline, MarketOddsBaseline, UniformBaseline
 from src.models.conditional_logit import ConditionalLogitModel
 from src.models.lgbm_ranker import LightGBMRankingModel
+from src.models.time_handicap import TimeHandicapModel
 
 # Learned models default to crowd information that exists before a pool game's
 # deadline. The ``*_closing_odds`` variants also read closing win odds, which is only
@@ -17,6 +18,7 @@ _FACTORIES: dict[str, Callable[[], RaceRankingModel]] = {
     "conditional_logit": lambda: ConditionalLogitModel(
         market="bet_distribution", name="conditional_logit"
     ),
+    "time_handicap": TimeHandicapModel,
     "bet_distribution": BetDistributionBaseline,
     "market_odds": MarketOddsBaseline,
     "uniform": UniformBaseline,
@@ -32,7 +34,12 @@ MODEL_NAMES: tuple[str, ...] = tuple(_FACTORIES)
 BASELINE_MODEL_NAMES: tuple[str, ...] = ("market_odds", "bet_distribution", "uniform")
 ML_MODEL_NAMES: frozenset[str] = frozenset(MODEL_NAMES) - frozenset(BASELINE_MODEL_NAMES)
 # Models that need no closing win odds, i.e. usable when building a system in advance.
-PRE_DEADLINE_MODEL_NAMES: tuple[str, ...] = ("lightgbm", "conditional_logit", "bet_distribution")
+PRE_DEADLINE_MODEL_NAMES: tuple[str, ...] = (
+    "lightgbm",
+    "conditional_logit",
+    "time_handicap",
+    "bet_distribution",
+)
 
 
 def create_ranking_model(name: str) -> RaceRankingModel:
