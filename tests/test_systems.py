@@ -608,3 +608,28 @@ def test_backtest_computes_roi_when_payouts_provided() -> None:
     assert metrics.total_payout_sek == pytest.approx(10.0)
     assert metrics.net_profit_sek == pytest.approx(6.0)
     assert metrics.roi == pytest.approx(1.5)
+
+
+def test_max_rows_for_budget_rejects_non_finite_stakes() -> None:
+    cfg = get_game_type_config("V4")
+    with pytest.raises(ValueError, match="finite positive"):
+        cfg.max_rows_for_budget(float("nan"))
+    with pytest.raises(ValueError, match="finite positive"):
+        cfg.max_rows_for_budget(float("inf"))
+
+
+def test_multi_coupon_handles_min_row_and_full_grid_stakes() -> None:
+    cfg = GameTypeConfig(name="MINI", num_legs=2, row_price_sek=2.0, payout_tiers=(2,))
+    legs = [
+        _make_leg("r1", 1, [0.7, 0.3]),
+        _make_leg("r2", 2, [0.6, 0.4]),
+    ]
+    # Single-row budget (2 SEK -> 1 row)
+    min_sys = build_system(legs, cfg, max_stake_sek=2.0, strategy="multi_coupon")
+    assert min_sys.num_rows == 1
+    assert min_sys.stake_sek == pytest.approx(2.0)
+
+    # Full-grid budget (50 SEK >> 4 rows * 2 SEK = 8 SEK)
+    full_sys = build_system(legs, cfg, max_stake_sek=50.0, strategy="multi_coupon")
+    assert full_sys.num_rows == 4
+    assert full_sys.expected_hit_prob == pytest.approx(1.0)

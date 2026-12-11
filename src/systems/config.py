@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 
@@ -16,10 +17,10 @@ class GameTypeConfig:
 
     def max_rows_for_budget(self, max_stake_sek: float) -> int:
         """Return the maximum integer number of rows affordable within ``max_stake_sek``."""
-        if max_stake_sek <= 0:
-            raise ValueError("max_stake_sek must be positive")
-        if self.row_price_sek <= 0:
-            raise ValueError("row_price_sek must be positive")
+        if not math.isfinite(max_stake_sek) or max_stake_sek <= 0:
+            raise ValueError("max_stake_sek must be a finite positive number")
+        if not math.isfinite(self.row_price_sek) or self.row_price_sek <= 0:
+            raise ValueError("row_price_sek must be a finite positive number")
         # Add tiny epsilon to avoid floating-point truncation (e.g. 100.0 / 0.50).
         return int((max_stake_sek + 1e-9) // self.row_price_sek)
 

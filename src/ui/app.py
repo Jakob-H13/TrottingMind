@@ -41,6 +41,7 @@ from src.systems import (
     BettingSystem,
     MultiCouponSystem,
     OptimizationStrategy,
+    SystemBacktestMetrics,
     attach_race_order_metadata,
     backtest_system_builder,
     build_system,
@@ -110,20 +111,85 @@ def _store_signature(processed_dir: Path) -> tuple[tuple[str, int, int], ...]:
 
 
 @st.cache_data(show_spinner=False)
+def _load_raw_dataset(
+    processed_dir_str: str,
+    signature: tuple[tuple[str, int, int], ...],
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Load processed ``(races, starts)`` once per Parquet version."""
+    del signature
+    store = RaceDataStore(Path(processed_dir_str))
+    return store.load_races(), store.load_starts()
+
+
+@st.cache_data(show_spinner=False)
 def _load_featured_dataset(
     processed_dir_str: str,
     signature: tuple[tuple[str, int, int], ...],
     horse_recent_races: int = 5,
 ) -> pl.DataFrame:
     """Load processed starts/races and compute leakage-free features once per data version."""
-    del signature  # Included in the cache key to invalidate after new ingests.
-    store = RaceDataStore(Path(processed_dir_str))
-    starts = store.load_starts()
-    races = store.load_races()
+    races, starts = _load_raw_dataset(processed_dir_str, signature)
     return build_features(
         starts,
         races,
         config=FeatureConfig(horse_recent_races=horse_recent_races),
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _predict_for_systems_cached(
+    processed_dir_str: str,
+    signature: tuple[tuple[str, int, int], ...],
+    model_name: str,
+    game_type: str,
+    train_end_iso: str | None,
+) -> pl.DataFrame:
+    """Compute and cache per-game predictions for the system construction tab."""
+    all_races, all_starts = _load_raw_dataset(processed_dir_str, signature)
+    if model_name not in ML_MODEL_NAMES:
+        model = create_ranking_model(model_name)
+        pool_starts = all_starts.filter(pl.col("game_type") == game_type)
+        pool_starts = attach_race_order_metadata(pool_starts, all_races)
+        return model.fit(pool_starts).predict_proba(pool_starts)
+
+    if train_end_iso is None or all_starts.height == 0:
+        return all_starts.head(0)
+    train_end = date.fromisoformat(train_end_iso)
+    max_date = date.fromisoformat(str(all_starts["race_date"].max()))
+    featured = _load_featured_dataset(processed_dir_str, signature)
+    split = chronological_split(
+        featured,
+        SplitConfig(train_end_date=train_end, val_end_date=max_date),
+    )
+    eval_pool = split.validation.filter(pl.col("game_type") == game_type)
+    if split.train.height == 0 or eval_pool.height == 0:
+        return eval_pool
+    fitted = _fit_cached_model(processed_dir_str, signature, model_name, train_end_iso)
+    return fitted.predict_proba(eval_pool)
+
+
+@st.cache_data(show_spinner=False)
+def _backtest_systems_cached(
+    processed_dir_str: str,
+    signature: tuple[tuple[str, int, int], ...],
+    model_name: str,
+    game_type: str,
+    train_end_iso: str | None,
+    max_stake_sek: float,
+    strategy: OptimizationStrategy,
+    max_coupons: int,
+) -> SystemBacktestMetrics:
+    """Run and cache system backtesting so stepping stakes doesn't stall or crash the UI."""
+    preds = _predict_for_systems_cached(
+        processed_dir_str, signature, model_name, game_type, train_end_iso
+    )
+    game_config = get_game_type_config(game_type)
+    return backtest_system_builder(
+        preds,
+        game_config,
+        max_stake_sek=max_stake_sek,
+        strategy=strategy,
+        max_coupons=max_coupons,
     )
 
 
@@ -181,8 +247,8 @@ def _render_live_ingest_progress(manager: BackgroundIngestManager) -> None:
 
 def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
     st.header("Lokal databas (Parquet)")
-    races = store.load_races()
-    starts = store.load_starts()
+    sig = _store_signature(store.processed_dir)
+    races, starts = _load_raw_dataset(str(store.processed_dir), sig)
 
     if races.height > 0:
         date_span = f"{races['race_date'].min()} - {races['race_date'].max()}"
@@ -245,7 +311,8 @@ def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
 
 def _render_backtest_tab(store: RaceDataStore) -> None:
     st.header("Kronologisk backtest")
-    starts = store.load_starts()
+    sig = _store_signature(store.processed_dir)
+    _, starts = _load_raw_dataset(str(store.processed_dir), sig)
     if starts.height == 0:
         st.info("Ingen lokal data finns än. Hämta historik under fliken 'Data & Inhämtning'.")
         return
@@ -310,10 +377,11 @@ def _render_backtest_tab(store: RaceDataStore) -> None:
         st.dataframe(pl.DataFrame(rows), use_container_width=True)
 
 
+@st.fragment
 def _render_systems_tab(store: RaceDataStore) -> None:
     st.header("Systemkonstruktion (alla rätt mot insats)")
-    starts = store.load_starts()
-    races = store.load_races()
+    sig = _store_signature(store.processed_dir)
+    _, starts = _load_raw_dataset(str(store.processed_dir), sig)
     if starts.height == 0:
         st.info("Ingen lokal data finns än. Hämta historik under fliken 'Data & Inhämtning'.")
         return
@@ -323,13 +391,32 @@ def _render_systems_tab(store: RaceDataStore) -> None:
 
     c1, c2, c3, c4, c5 = st.columns(5)
     game_type = c1.selectbox("Spelform", options=game_options, index=default_game_idx)
+    game_config = get_game_type_config(str(game_type))
+    min_stake = max(1.0, float(game_config.row_price_sek))
+    if (
+        "systems_max_stake" in st.session_state
+        and st.session_state["systems_max_stake"] is not None
+        and float(st.session_state["systems_max_stake"]) < min_stake
+    ):
+        st.session_state["systems_max_stake"] = min_stake
     model_name = c2.selectbox("Modell", options=list(MODEL_OPTIONS), index=0)
-    max_stake = c3.number_input(
-        "Maxinsats (kr)", min_value=1.0, max_value=50000.0, value=200.0, step=25.0
+    max_stake_raw = c3.number_input(
+        "Maxinsats (kr)",
+        min_value=min_stake,
+        max_value=50000.0,
+        value=max(200.0, min_stake),
+        step=25.0,
+        key="systems_max_stake",
     )
     strategy, max_coupons = _strategy_inputs(c4, c5, key_prefix="systems")
 
-    game_config = get_game_type_config(str(game_type))
+    if max_stake_raw is None or float(max_stake_raw) < game_config.row_price_sek:
+        st.warning(
+            f"Maxinsats måste vara minst {game_config.row_price_sek:.2f} kr för {game_config.name}."
+        )
+        return
+    max_stake = float(max_stake_raw)
+
     pool_starts = starts.filter(pl.col("game_type") == game_config.name)
 
     if pool_starts.height == 0:
@@ -348,28 +435,36 @@ def _render_systems_tab(store: RaceDataStore) -> None:
             key="systems_train_end",
         )
 
-    preds = _predict_for_systems(
-        model_name=str(model_name),
-        store=store,
-        all_starts=starts,
-        all_races=races,
-        game_type=game_config.name,
-        train_end=train_end,
-    )
-    if preds.height == 0:
-        st.info(
-            "Inga utvärderingsomgångar finns efter valt träningsdatum. "
-            "Välj ett tidigare träningsdatum eller hämta mer historik."
+    train_end_iso = train_end.isoformat() if train_end is not None else None
+    with st.spinner("Beräknar sannolikheter och bygger system..."):
+        preds = _predict_for_systems_cached(
+            str(store.processed_dir),
+            sig,
+            str(model_name),
+            game_config.name,
+            train_end_iso,
         )
-        return
+        if preds.height == 0:
+            st.info(
+                "Inga utvärderingsomgångar finns efter valt träningsdatum. "
+                "Välj ett tidigare träningsdatum eller hämta mer historik."
+            )
+            return
 
-    sys_metrics = backtest_system_builder(
-        preds,
-        game_config,
-        max_stake_sek=float(max_stake),
-        strategy=strategy,
-        max_coupons=max_coupons,
-    )
+        try:
+            sys_metrics = _backtest_systems_cached(
+                str(store.processed_dir),
+                sig,
+                str(model_name),
+                game_config.name,
+                train_end_iso,
+                max_stake,
+                strategy,
+                max_coupons,
+            )
+        except ValueError as exc:
+            st.warning(f"Kunde inte bygga system för vald insats: {exc}")
+            return
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Kompletta omgångar", sys_metrics.num_games)
@@ -402,14 +497,18 @@ def _render_systems_tab(store: RaceDataStore) -> None:
         game_preds = preds.filter(pl.col("game_id") == selected_game)
         legs = legs_from_predictions(game_preds)
         if len(legs) == game_config.num_legs:
-            system = build_system(
-                legs,
-                game_config,
-                max_stake_sek=float(max_stake),
-                strategy=strategy,
-                max_coupons=max_coupons,
-                game_id=str(selected_game),
-            )
+            try:
+                system = build_system(
+                    legs,
+                    game_config,
+                    max_stake_sek=max_stake,
+                    strategy=strategy,
+                    max_coupons=max_coupons,
+                    game_id=str(selected_game),
+                )
+            except ValueError as exc:
+                st.warning(f"Kunde inte bygga system för vald omgång: {exc}")
+                return
             _render_system(
                 system,
                 winners_by_race=extract_winners_by_race(game_preds),
@@ -417,6 +516,7 @@ def _render_systems_tab(store: RaceDataStore) -> None:
             )
 
 
+@st.fragment
 def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
     st.header("Kommande omgångar (live från ATG)")
     st.caption(
@@ -451,16 +551,24 @@ def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
         key="upcoming_game_select",
     )
     selected_info = next(g for g in games if g.game_id == selected_id)
+    selected_config = get_game_type_config(selected_info.game_type)
+    min_upcoming_stake = max(1.0, float(selected_config.row_price_sek))
+    if (
+        "upcoming_max_stake" in st.session_state
+        and st.session_state["upcoming_max_stake"] is not None
+        and float(st.session_state["upcoming_max_stake"]) < min_upcoming_stake
+    ):
+        st.session_state["upcoming_max_stake"] = min_upcoming_stake
 
     u1, u2, u3 = st.columns(3)
     model_name = u1.selectbox(
         "Modell", options=list(UPCOMING_MODEL_OPTIONS), index=0, key="upcoming_model"
     )
-    max_stake = u2.number_input(
+    max_stake_raw = u2.number_input(
         "Maxinsats (kr)",
-        min_value=1.0,
+        min_value=min_upcoming_stake,
         max_value=50000.0,
-        value=200.0,
+        value=max(200.0, min_upcoming_stake),
         step=25.0,
         key="upcoming_max_stake",
     )
@@ -517,14 +625,24 @@ def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
         st.warning(f"Hittade {len(legs)} av {game_config.num_legs} avdelningar med aktiva hästar.")
         return
 
-    system = build_system(
-        legs,
-        game_config,
-        max_stake_sek=float(max_stake),
-        strategy=strategy,
-        max_coupons=max_coupons,
-        game_id=selected_info.game_id,
-    )
+    if max_stake_raw is None or float(max_stake_raw) < game_config.row_price_sek:
+        st.warning(
+            f"Maxinsats måste vara minst {game_config.row_price_sek:.2f} kr för {game_config.name}."
+        )
+        return
+
+    try:
+        system = build_system(
+            legs,
+            game_config,
+            max_stake_sek=float(max_stake_raw),
+            strategy=strategy,
+            max_coupons=max_coupons,
+            game_id=selected_info.game_id,
+        )
+    except ValueError as exc:
+        st.warning(f"Kunde inte bygga system för vald insats: {exc}")
+        return
     st.success(f"Snapshot sparad: `{snapshot_path}`")
     _render_system(system)
 
@@ -605,36 +723,6 @@ def _render_system(
                 row["Utfall"] = ("Träff" if is_hit else "Miss") if race_winners else "-"
             leg_rows.append(row)
         st.dataframe(pl.DataFrame(leg_rows), use_container_width=True)
-
-
-def _predict_for_systems(
-    *,
-    model_name: str,
-    store: RaceDataStore,
-    all_starts: pl.DataFrame,
-    all_races: pl.DataFrame,
-    game_type: str,
-    train_end: date | None,
-) -> pl.DataFrame:
-    if model_name not in ML_MODEL_NAMES:
-        model = create_ranking_model(model_name)
-        pool_starts = all_starts.filter(pl.col("game_type") == game_type)
-        pool_starts = attach_race_order_metadata(pool_starts, all_races)
-        return model.fit(pool_starts).predict_proba(pool_starts)
-
-    assert train_end is not None
-    sig = _store_signature(store.processed_dir)
-    max_date = date.fromisoformat(str(all_starts["race_date"].max()))
-    featured = _load_featured_dataset(str(store.processed_dir), sig)
-    split = chronological_split(
-        featured,
-        SplitConfig(train_end_date=train_end, val_end_date=max_date),
-    )
-    eval_pool = split.validation.filter(pl.col("game_type") == game_type)
-    if split.train.height == 0 or eval_pool.height == 0:
-        return eval_pool
-    fitted = _fit_cached_model(str(store.processed_dir), sig, model_name, train_end.isoformat())
-    return fitted.predict_proba(eval_pool)
 
 
 def _predict_upcoming_game(
