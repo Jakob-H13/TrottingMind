@@ -10,12 +10,16 @@ from src.models.backtest import (
 )
 from src.models.base import RaceRankingModel, normalize_race_probabilities
 from src.models.baselines import BetDistributionBaseline, MarketOddsBaseline, UniformBaseline
+from src.models.conditional_logit import ConditionalLogitModel
+from src.models.lgbm_ranker import LightGBMRankingModel
 from src.models.metrics import RankingMetrics, evaluate_predictions
 
 __all__ = [
     "BacktestResult",
     "BetDistributionBaseline",
     "ChronologicalSplit",
+    "ConditionalLogitModel",
+    "LightGBMRankingModel",
     "MarketOddsBaseline",
     "RaceRankingModel",
     "RankingMetrics",
