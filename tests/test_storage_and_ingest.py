@@ -10,7 +10,11 @@ import httpx
 
 from src.data.atg_client import AtgApiClient
 from src.data.cache import RawJsonCache
-from src.data.ingest import ingest_date_range
+from src.data.ingest import (
+    fetch_upcoming_game_snapshot,
+    ingest_date_range,
+    list_games_for_date,
+)
 from src.data.storage import RaceDataStore
 
 
@@ -167,3 +171,35 @@ def test_ingest_date_range_stores_parquet_deduplicates_and_queries_duckdb(tmp_pa
     assert rows[1]["race_id"] == "2025-11-15_14_3"
     assert rows[1]["game_type"] == "V85"
     assert rows[1]["bet_distribution_pct"] == 42.0
+
+    # Verify leg_number is persisted for pool games and null for non-pool races.
+    stored_races = store.load_races().sort("race_id").to_dicts()
+    assert stored_races[0]["leg_number"] is None
+    assert stored_races[1]["leg_number"] == 1
+
+    # Verify upcoming game listing and live snapshot persistence.
+    upcoming = list_games_for_date(date(2025, 11, 15), client=client, use_cache=False)
+    assert len(upcoming) == 1
+    assert upcoming[0].game_id == "V85_2025-11-15_14_3"
+    assert upcoming[0].track_names == ("Eskilstuna",)
+
+    snap_races, snap_starts, snap_path = fetch_upcoming_game_snapshot(
+        "V85_2025-11-15_14_3", client=client
+    )
+    assert Path(snap_path).exists()
+    assert snap_races["leg_number"].to_list() == [1]
+    assert snap_starts.height == 2
+
+
+def test_store_load_aligns_legacy_parquet_without_leg_number(tmp_path: Path) -> None:
+    import polars as pl
+
+    store = RaceDataStore(tmp_path / "processed")
+    store.processed_dir.mkdir(parents=True, exist_ok=True)
+    # Write a legacy Parquet file missing leg_number.
+    legacy = pl.DataFrame({"race_id": ["2025-11-15_14_5"], "race_date": ["2025-11-15"]})
+    legacy.write_parquet(store.races_path)
+
+    loaded = store.load_races()
+    assert "leg_number" in loaded.columns
+    assert loaded["leg_number"].to_list() == [None]

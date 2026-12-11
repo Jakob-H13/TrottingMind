@@ -11,7 +11,16 @@ from pathlib import Path
 import polars as pl
 import streamlit as st
 
-from src.data import AtgApiClient, RaceDataStore, RawJsonCache, ingest_date_range
+from src.data import (
+    AtgApiClient,
+    AtgApiError,
+    RaceDataStore,
+    RawJsonCache,
+    UpcomingGameInfo,
+    fetch_upcoming_game_snapshot,
+    ingest_date_range,
+    list_games_for_date,
+)
 from src.features import FeatureConfig, build_features
 from src.models import (
     BetDistributionBaseline,
@@ -28,11 +37,20 @@ from src.systems import (
     GAME_TYPE_CONFIGS,
     OptimizationStrategy,
     backtest_system_builder,
+    extract_winners_by_race,
     get_game_type_config,
     legs_from_predictions,
     optimize_system_exact,
     optimize_system_greedy,
 )
+
+MODEL_OPTIONS: tuple[str, ...] = (
+    "market_odds",
+    "bet_distribution",
+    "conditional_logit",
+    "lightgbm",
+)
+ML_MODEL_NAMES: frozenset[str] = frozenset({"conditional_logit", "lightgbm"})
 
 
 def main() -> None:
@@ -43,8 +61,13 @@ def main() -> None:
     data_dir = Path(st.sidebar.text_input("Datamapp", value="data"))
     store = RaceDataStore(data_dir / "processed")
 
-    tab_data, tab_backtest, tab_systems = st.tabs(
-        ["Data & Inhämtning", "Backtest & Modeller", "Systemkonstruktion"]
+    tab_data, tab_backtest, tab_systems, tab_upcoming = st.tabs(
+        [
+            "Data & Inhämtning",
+            "Backtest & Modeller",
+            "Systemkonstruktion",
+            "Kommande omgångar",
+        ]
     )
 
     with tab_data:
@@ -55,6 +78,9 @@ def main() -> None:
 
     with tab_systems:
         _render_systems_tab(store)
+
+    with tab_upcoming:
+        _render_upcoming_tab(data_dir, store)
 
 
 def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
@@ -73,11 +99,18 @@ def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
         col3.metric("Datumspann", "Ingen data")
 
     st.subheader("Hämta historiska lopp från ATG")
+    st.caption(
+        "Tips: För tillförlitlig ML-träning och häst-/kusk-/tränarhistorik rekommenderas "
+        "minst 6-12 månaders historik inklusive vanliga travlopp (inte bara spelformslopp)."
+    )
     today = date.today()
     c1, c2 = st.columns(2)
     start_d = c1.date_input("Startdatum", value=today - timedelta(days=7))
     end_d = c2.date_input("Slutdatum", value=today - timedelta(days=1))
-    pool_only = st.checkbox("Hämta enbart spelformslopp (snabbare)", value=True)
+    pool_only = st.checkbox(
+        "Hämta enbart spelformslopp (snabbare, men ger glesare hästhistorik)",
+        value=False,
+    )
 
     if st.button("Hämta data från ATG", type="primary"):
         cache = RawJsonCache(data_dir / "raw")
@@ -165,16 +198,21 @@ def _render_backtest_tab(store: RaceDataStore) -> None:
 def _render_systems_tab(store: RaceDataStore) -> None:
     st.header("Systemkonstruktion (alla rätt mot insats)")
     starts = store.load_starts()
+    races = store.load_races()
     if starts.height == 0:
         st.info("Ingen lokal data finns än. Hämta historik under fliken 'Data & Inhämtning'.")
         return
 
-    c1, c2, c3 = st.columns(3)
-    game_type = c1.selectbox("Spelform", options=sorted(GAME_TYPE_CONFIGS.keys()), index=5)
-    max_stake = c2.number_input(
+    game_options = sorted(GAME_TYPE_CONFIGS.keys())
+    default_game_idx = game_options.index("V75") if "V75" in game_options else 0
+
+    c1, c2, c3, c4 = st.columns(4)
+    game_type = c1.selectbox("Spelform", options=game_options, index=default_game_idx)
+    model_name = c2.selectbox("Modell", options=list(MODEL_OPTIONS), index=0)
+    max_stake = c3.number_input(
         "Maxinsats (kr)", min_value=1.0, max_value=50000.0, value=200.0, step=25.0
     )
-    strategy_choice = c3.selectbox("Strategi", options=["exact", "greedy"], index=0)
+    strategy_choice = c4.selectbox("Strategi", options=["exact", "greedy"], index=0)
     strategy: OptimizationStrategy = "exact" if strategy_choice == "exact" else "greedy"
 
     game_config = get_game_type_config(str(game_type))
@@ -184,7 +222,32 @@ def _render_systems_tab(store: RaceDataStore) -> None:
         st.warning(f"Hittade inga lagrade omgångar för {game_config.name}.")
         return
 
-    preds = MarketOddsBaseline().fit(pool_starts).predict_proba(pool_starts)
+    train_end: date | None = None
+    if model_name in ML_MODEL_NAMES:
+        all_dates = sorted(starts["race_date"].drop_nulls().unique().to_list())
+        min_d = date.fromisoformat(str(all_dates[0]))
+        max_d = date.fromisoformat(str(all_dates[-1]))
+        default_cutoff = min_d + timedelta(days=max(1, (max_d - min_d).days * 7 // 10))
+        train_end = st.date_input(
+            "Sista träningsdatum (ML-modellen utvärderas endast på senare omgångar)",
+            value=min(default_cutoff, max_d),
+            key="systems_train_end",
+        )
+
+    preds = _predict_for_systems(
+        model_name=str(model_name),
+        all_starts=starts,
+        all_races=races,
+        game_type=game_config.name,
+        train_end=train_end,
+    )
+    if preds.height == 0:
+        st.info(
+            "Inga utvärderingsomgångar finns efter valt träningsdatum. "
+            "Välj ett tidigare träningsdatum eller hämta mer historik."
+        )
+        return
+
     sys_metrics = backtest_system_builder(
         preds,
         game_config,
@@ -211,7 +274,13 @@ def _render_systems_tab(store: RaceDataStore) -> None:
         f"{sys_metrics.avg_stake_sek:.1f} kr" if sys_metrics.num_games > 0 else "-",
     )
 
-    game_ids = sorted(pool_starts["game_id"].drop_nulls().unique().to_list(), reverse=True)
+    if sys_metrics.num_games > 0 and sys_metrics.tier_hits:
+        tier_summary = " | ".join(
+            f"**{tier} rätt:** {count}" for tier, count in sys_metrics.tier_hits.items()
+        )
+        st.caption(f"Vinstgrupper: {tier_summary}")
+
+    game_ids = sorted(preds["game_id"].drop_nulls().unique().to_list(), reverse=True)
     selected_game = st.selectbox("Inspektera system för enskild omgång", options=game_ids)
     if selected_game:
         game_preds = preds.filter(pl.col("game_id") == selected_game)
@@ -226,21 +295,261 @@ def _render_systems_tab(store: RaceDataStore) -> None:
                     legs, game_config, max_stake_sek=float(max_stake), game_id=str(selected_game)
                 )
             )
+            winners_by_race = extract_winners_by_race(game_preds)
+            winner_names = _winner_labels_by_race(game_preds)
+            hits = sum(
+                1
+                for leg in system.legs
+                if any(n in winners_by_race.get(leg.race_id, set()) for n in leg.start_numbers)
+            )
+            has_results = any(bool(winners_by_race.get(leg.race_id)) for leg in system.legs)
+            result_suffix = f", utfall: {hits}/{game_config.num_legs} rätt" if has_results else ""
             st.write(
                 f"**{system.num_rows} rader — {system.stake_sek:.2f} kr** "
                 f"(förväntad chans till alla rätt: {system.expected_hit_prob * 100:.1f}%, "
-                f"spikar: {system.num_bankers})"
+                f"spikar: {system.num_bankers}{result_suffix})"
             )
-            leg_rows = [
-                {
-                    "Avd": leg.leg_number,
-                    "Antal hästar": leg.num_selected,
-                    "Startnummer": ", ".join(str(n) for n in leg.start_numbers),
-                    "Avdelningschans (%)": round(leg.leg_hit_prob * 100.0, 1),
-                }
-                for leg in system.legs
-            ]
+            leg_rows = []
+            for leg in system.legs:
+                race_winners = winners_by_race.get(leg.race_id, set())
+                selected_labels = ", ".join(
+                    f"{c.start_number} {c.horse_name}" if c.horse_name else str(c.start_number)
+                    for c in leg.selected
+                )
+                if race_winners:
+                    is_hit = any(n in race_winners for n in leg.start_numbers)
+                    status = "Träff" if is_hit else "Miss"
+                    winner_text = winner_names.get(
+                        leg.race_id, ", ".join(str(w) for w in sorted(race_winners))
+                    )
+                else:
+                    status = "-"
+                    winner_text = "-"
+                leg_rows.append(
+                    {
+                        "Avd": leg.leg_number,
+                        "Antal hästar": leg.num_selected,
+                        "Valda hästar": selected_labels,
+                        "Avdelningschans (%)": round(leg.leg_hit_prob * 100.0, 1),
+                        "Vinnare": winner_text,
+                        "Utfall": status,
+                    }
+                )
             st.dataframe(pl.DataFrame(leg_rows), use_container_width=True)
+
+
+def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
+    st.header("Kommande omgångar (live från ATG)")
+    st.caption(
+        "Hämtar aktuell startlista, strykningar, odds och streckprocent live från ATG "
+        "och sparar en tidsstämplad förhandssnapshot i råcachen."
+    )
+
+    c1, c2 = st.columns([1, 2])
+    target_date = c1.date_input("Datum", value=date.today(), key="upcoming_date")
+    if c2.button("Sök omgångar på ATG", key="upcoming_search"):
+        cache = RawJsonCache(data_dir / "raw")
+        try:
+            with (
+                st.spinner("Hämtar tävlingskalender från ATG..."),
+                AtgApiClient(cache=cache) as client,
+            ):
+                games = list_games_for_date(target_date, client=client, use_cache=False)
+            st.session_state["upcoming_games"] = games
+        except AtgApiError as exc:
+            st.error(f"Kunde inte hämta kalender från ATG: {exc}")
+
+    games: list[UpcomingGameInfo] = st.session_state.get("upcoming_games", [])
+    if not games:
+        st.info("Klicka på 'Sök omgångar på ATG' för att lista spelformer för valt datum.")
+        return
+
+    game_labels = {g.game_id: _format_upcoming_label(g) for g in games}
+    selected_id = st.selectbox(
+        "Välj omgång",
+        options=[g.game_id for g in games],
+        format_func=lambda gid: game_labels.get(str(gid), str(gid)),
+        key="upcoming_game_select",
+    )
+    selected_info = next(g for g in games if g.game_id == selected_id)
+
+    u1, u2, u3 = st.columns(3)
+    model_name = u1.selectbox("Modell", options=list(MODEL_OPTIONS), index=0, key="upcoming_model")
+    max_stake = u2.number_input(
+        "Maxinsats (kr)",
+        min_value=1.0,
+        max_value=50000.0,
+        value=200.0,
+        step=25.0,
+        key="upcoming_max_stake",
+    )
+    strategy_choice = u3.selectbox(
+        "Strategi", options=["exact", "greedy"], index=0, key="upcoming_strategy"
+    )
+    strategy: OptimizationStrategy = "exact" if strategy_choice == "exact" else "greedy"
+
+    if st.button("Hämta live-snapshot & bygg system", type="primary", key="upcoming_build"):
+        cache = RawJsonCache(data_dir / "raw")
+        try:
+            with (
+                st.spinner("Hämtar live-data och sparar förhandssnapshot..."),
+                AtgApiClient(cache=cache) as client,
+            ):
+                upcoming_races, upcoming_starts, snapshot_path = fetch_upcoming_game_snapshot(
+                    selected_info.game_id, client=client
+                )
+        except AtgApiError as exc:
+            st.error(f"Kunde inte hämta omgång från ATG: {exc}")
+            return
+
+        if upcoming_starts.height == 0:
+            st.warning("Omgången saknar startlista ännu.")
+            return
+
+        game_config = get_game_type_config(selected_info.game_type)
+        preds = _predict_upcoming_game(
+            model_name=str(model_name),
+            upcoming_starts=upcoming_starts,
+            upcoming_races=upcoming_races,
+            store=store,
+        )
+        legs = legs_from_predictions(preds)
+        if len(legs) != game_config.num_legs:
+            st.warning(
+                f"Hittade {len(legs)} av {game_config.num_legs} avdelningar med aktiva hästar."
+            )
+            return
+
+        system = (
+            optimize_system_exact(
+                legs, game_config, max_stake_sek=float(max_stake), game_id=selected_info.game_id
+            )
+            if strategy == "exact"
+            else optimize_system_greedy(
+                legs, game_config, max_stake_sek=float(max_stake), game_id=selected_info.game_id
+            )
+        )
+        st.success(f"Snapshot sparad: `{snapshot_path}`")
+        st.write(
+            f"**{system.num_rows} rader — {system.stake_sek:.2f} kr** "
+            f"(förväntad chans till alla rätt: {system.expected_hit_prob * 100:.1f}%, "
+            f"spikar: {system.num_bankers})"
+        )
+        leg_rows = [
+            {
+                "Avd": leg.leg_number,
+                "Antal hästar": leg.num_selected,
+                "Valda hästar": ", ".join(
+                    f"{c.start_number} {c.horse_name}" if c.horse_name else str(c.start_number)
+                    for c in leg.selected
+                ),
+                "Avdelningschans (%)": round(leg.leg_hit_prob * 100.0, 1),
+            }
+            for leg in system.legs
+        ]
+        st.dataframe(pl.DataFrame(leg_rows), use_container_width=True)
+
+
+def _instantiate_model(model_name: str) -> RaceRankingModel:
+    if model_name == "market_odds":
+        return MarketOddsBaseline()
+    if model_name == "bet_distribution":
+        return BetDistributionBaseline()
+    if model_name == "conditional_logit":
+        return ConditionalLogitModel()
+    if model_name == "lightgbm":
+        return LightGBMRankingModel(random_state=42)
+    raise ValueError(f"Unsupported model: {model_name}")
+
+
+def _predict_for_systems(
+    *,
+    model_name: str,
+    all_starts: pl.DataFrame,
+    all_races: pl.DataFrame,
+    game_type: str,
+    train_end: date | None,
+) -> pl.DataFrame:
+    model = _instantiate_model(model_name)
+    if model_name not in ML_MODEL_NAMES:
+        pool_starts = all_starts.filter(pl.col("game_type") == game_type)
+        return model.fit(pool_starts).predict_proba(pool_starts)
+
+    assert train_end is not None
+    max_date = date.fromisoformat(str(all_starts["race_date"].max()))
+    featured = build_features(all_starts, all_races)
+    split = chronological_split(
+        featured,
+        SplitConfig(train_end_date=train_end, val_end_date=max_date),
+    )
+    eval_pool = split.validation.filter(pl.col("game_type") == game_type)
+    if split.train.height == 0 or eval_pool.height == 0:
+        return eval_pool
+    return model.fit(split.train).predict_proba(eval_pool)
+
+
+def _predict_upcoming_game(
+    *,
+    model_name: str,
+    upcoming_starts: pl.DataFrame,
+    upcoming_races: pl.DataFrame,
+    store: RaceDataStore,
+) -> pl.DataFrame:
+    model = _instantiate_model(model_name)
+    if model_name not in ML_MODEL_NAMES:
+        return model.fit(upcoming_starts).predict_proba(upcoming_starts)
+
+    hist_starts = store.load_starts()
+    hist_races = store.load_races()
+    upcoming_min_date = str(upcoming_starts["race_date"].min())
+    train_starts = hist_starts.filter(pl.col("race_date") < upcoming_min_date)
+    if train_starts.height == 0:
+        st.warning("Ingen historik före omgångens datum — faller tillbaka på market_odds.")
+        return MarketOddsBaseline().fit(upcoming_starts).predict_proba(upcoming_starts)
+
+    combined_starts = pl.concat([train_starts, upcoming_starts], how="vertical")
+    combined_races = (
+        pl.concat(
+            [hist_races.filter(pl.col("race_date") < upcoming_min_date), upcoming_races],
+            how="vertical",
+        )
+        if hist_races.height > 0
+        else upcoming_races
+    )
+    featured = build_features(combined_starts, combined_races)
+    train_featured = featured.filter(pl.col("race_date") < upcoming_min_date)
+    upcoming_ids = set(upcoming_starts["race_id"].unique().to_list())
+    eval_featured = featured.filter(pl.col("race_id").is_in(list(upcoming_ids)))
+    return model.fit(train_featured).predict_proba(eval_featured)
+
+
+def _format_upcoming_label(game: UpcomingGameInfo) -> str:
+    tracks = ", ".join(game.track_names) or game.game_id
+    time_part = (
+        f" ({game.scheduled_start_time[11:16]})"
+        if game.scheduled_start_time and len(game.scheduled_start_time) >= 16
+        else ""
+    )
+    return f"{game.game_type} — {tracks}{time_part}"
+
+
+def _winner_labels_by_race(game_df: pl.DataFrame) -> dict[str, str]:
+    if "is_winner" not in game_df.columns:
+        return {}
+    has_name = "horse_name" in game_df.columns
+    cols = ["race_id", "start_number", *(["horse_name"] if has_name else [])]
+    winners = game_df.filter(
+        ~pl.col("scratched").fill_null(False) & pl.col("is_winner").fill_null(False)
+    ).select(cols)
+    grouped: dict[str, list[str]] = {}
+    for row in winners.iter_rows(named=True):
+        label = (
+            f"{int(row['start_number'])} {row['horse_name']}"
+            if has_name and row.get("horse_name")
+            else str(int(row["start_number"]))
+        )
+        grouped.setdefault(str(row["race_id"]), []).append(label)
+    return {rid: ", ".join(labels) for rid, labels in grouped.items()}
 
 
 if __name__ == "__main__":

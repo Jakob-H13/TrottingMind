@@ -13,6 +13,7 @@ from src.data.atg_client import AtgApiClient
 from src.data.storage import (
     RaceDataStore,
     empty_starts_frame,
+    flatten_game_to_frames,
     flatten_race_to_frames,
 )
 
@@ -21,6 +22,58 @@ logger = logging.getLogger(__name__)
 # Priority order for pool games so races appearing in multiple pools inherit
 # the primary multi-race pool metadata and bet distribution.
 DEFAULT_POOL_GAME_TYPES: tuple[str, ...] = ("V75", "V85", "V86", "V64", "V65", "GS75")
+
+
+@dataclass(frozen=True)
+class UpcomingGameInfo:
+    """Summary metadata for a pool game available on a calendar date."""
+
+    game_id: str
+    game_type: str
+    race_date: str
+    scheduled_start_time: str | None
+    track_names: tuple[str, ...]
+
+
+def list_games_for_date(
+    day: date,
+    *,
+    client: AtgApiClient,
+    game_types: Sequence[str] | None = None,
+    use_cache: bool = False,
+) -> list[UpcomingGameInfo]:
+    """List trotting pool games scheduled on ``day`` directly from the ATG calendar."""
+    target_types = tuple(game_types) if game_types is not None else DEFAULT_POOL_GAME_TYPES
+    calendar = client.get_calendar_day(day, use_cache=use_cache)
+    trot_tracks = {track.id: track.name for track in calendar.tracks if track.sport == "trot"}
+
+    games: list[UpcomingGameInfo] = []
+    for game_type in target_types:
+        for entry in calendar.games.get(game_type, []):
+            if entry.tracks and not any(tid in trot_tracks for tid in entry.tracks):
+                continue
+            names = tuple(trot_tracks[tid] for tid in entry.tracks if trot_tracks.get(tid))
+            games.append(
+                UpcomingGameInfo(
+                    game_id=entry.id,
+                    game_type=game_type,
+                    race_date=day.isoformat(),
+                    scheduled_start_time=entry.scheduled_start_time or entry.start_time,
+                    track_names=names,
+                )
+            )
+    return games
+
+
+def fetch_upcoming_game_snapshot(
+    game_id: str,
+    *,
+    client: AtgApiClient,
+) -> tuple[pl.DataFrame, pl.DataFrame, str]:
+    """Fetch live upcoming game data from ATG and save a timestamped pre-race snapshot."""
+    game, snapshot_path = client.snapshot_game(game_id)
+    races_df, starts_df = flatten_game_to_frames(game)
+    return races_df, starts_df, snapshot_path
 
 
 @dataclass(frozen=True)
@@ -87,7 +140,7 @@ def ingest_date_range(
                 game = client.get_game(game_entry.id, use_cache=use_cache)
                 games_fetched += 1
                 resolved_type = game.resolved_game_type()
-                for race in game.races:
+                for leg_number, race in enumerate(game.races, start=1):
                     if race.id in seen_race_ids:
                         continue
                     if race.sport and race.sport != "trot":
@@ -96,6 +149,7 @@ def ingest_date_range(
                         race,
                         game_id=game.id,
                         game_type=resolved_type,
+                        leg_number=leg_number,
                     )
                     day_race_frames.append(r_df)
                     day_start_frames.append(s_df)

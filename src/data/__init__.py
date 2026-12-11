@@ -2,7 +2,14 @@
 
 from src.data.atg_client import AtgApiClient, AtgApiError
 from src.data.cache import RawJsonCache
-from src.data.ingest import DEFAULT_POOL_GAME_TYPES, IngestionSummary, ingest_date_range
+from src.data.ingest import (
+    DEFAULT_POOL_GAME_TYPES,
+    IngestionSummary,
+    UpcomingGameInfo,
+    fetch_upcoming_game_snapshot,
+    ingest_date_range,
+    list_games_for_date,
+)
 from src.data.storage import RaceDataStore
 
 __all__ = [
@@ -12,5 +19,8 @@ __all__ = [
     "IngestionSummary",
     "RaceDataStore",
     "RawJsonCache",
+    "UpcomingGameInfo",
+    "fetch_upcoming_game_snapshot",
     "ingest_date_range",
+    "list_games_for_date",
 ]

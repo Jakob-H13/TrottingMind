@@ -45,6 +45,7 @@ class SystemBacktestMetrics:
     total_stake_sek: float
     hit_rate_per_100_sek: float
     outcomes: tuple[GameSystemOutcome, ...]
+    tier_hits: dict[int, int]
 
 
 def evaluate_system_on_game(
@@ -101,7 +102,7 @@ def backtest_system_builder(
         if len(legs) != game_config.num_legs:
             continue
 
-        winners_by_race = _extract_winners_by_race(game_df)
+        winners_by_race = extract_winners_by_race(game_df)
         if any(not winners_by_race.get(leg.race_id) for leg in legs):
             continue
 
@@ -129,6 +130,7 @@ def backtest_system_builder(
         outcomes.append(evaluate_system_on_game(system, winners_by_race))
 
     num_games = len(outcomes)
+    empty_tiers = {tier: 0 for tier in game_config.payout_tiers}
     if num_games == 0:
         return SystemBacktestMetrics(
             game_type=game_config.name,
@@ -144,9 +146,14 @@ def backtest_system_builder(
             total_stake_sek=0.0,
             hit_rate_per_100_sek=float("nan"),
             outcomes=(),
+            tier_hits=empty_tiers,
         )
 
     full_hits = sum(1 for o in outcomes if o.is_full_hit)
+    tier_hits = {
+        tier: sum(1 for o in outcomes if o.legs_correct == tier)
+        for tier in game_config.payout_tiers
+    }
     total_stake = round(sum(o.stake_sek for o in outcomes), 2)
     avg_stake = total_stake / num_games
     hit_rate = full_hits / num_games
@@ -165,10 +172,14 @@ def backtest_system_builder(
         total_stake_sek=total_stake,
         hit_rate_per_100_sek=(hit_rate / avg_stake) * 100.0 if avg_stake > 0 else float("nan"),
         outcomes=tuple(outcomes),
+        tier_hits=tier_hits,
     )
 
 
-def _extract_winners_by_race(game_df: pl.DataFrame) -> dict[str, set[int]]:
+def extract_winners_by_race(game_df: pl.DataFrame) -> dict[str, set[int]]:
+    """Return mapping of ``race_id -> winning start_number(s)`` for active winners."""
+    if "is_winner" not in game_df.columns:
+        return {}
     winners = game_df.filter(
         ~pl.col("scratched").fill_null(False) & pl.col("is_winner").fill_null(False)
     )

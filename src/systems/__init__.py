@@ -7,6 +7,7 @@ from src.systems.evaluate import (
     SystemBacktestMetrics,
     backtest_system_builder,
     evaluate_system_on_game,
+    extract_winners_by_race,
 )
 from src.systems.optimizer import (
     optimize_system_exact,
@@ -33,6 +34,7 @@ __all__ = [
     "SystemBacktestMetrics",
     "backtest_system_builder",
     "evaluate_system_on_game",
+    "extract_winners_by_race",
     "get_game_type_config",
     "legs_from_predictions",
     "optimize_system_exact",

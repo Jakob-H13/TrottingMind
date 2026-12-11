@@ -11,6 +11,7 @@ from src.systems import (
     LegDistribution,
     backtest_system_builder,
     get_game_type_config,
+    legs_from_predictions,
     optimize_system_exact,
     optimize_system_for_target_prob,
     optimize_system_greedy,
@@ -194,3 +195,34 @@ def test_backtest_system_builder_evaluates_full_hits_and_skips_incomplete_games(
     assert metrics.avg_legs_correct == pytest.approx(1.5)
     assert metrics.avg_stake_sek == pytest.approx(4.0)
     assert metrics.total_stake_sek == pytest.approx(8.0)
+    assert metrics.tier_hits == {2: 1}
+
+
+def test_legs_from_predictions_orders_numerically_and_respects_leg_number() -> None:
+    # Without leg_number: races 5..11 must NOT sort _10/_11 before _5.
+    rows = [
+        {
+            "race_id": f"2026-11-28_5_{num}",
+            "start_number": 1,
+            "scratched": False,
+            "predicted_prob": 1.0,
+        }
+        for num in (10, 11, 5, 6, 7, 8, 9)
+    ]
+    legs = legs_from_predictions(pl.DataFrame(rows))
+    assert [leg.race_id for leg in legs] == [f"2026-11-28_5_{num}" for num in range(5, 12)]
+    assert [leg.leg_number for leg in legs] == [1, 2, 3, 4, 5, 6, 7]
+
+    # With explicit leg_number (e.g. multi-track V86 alternating between tracks):
+    v86_rows = [
+        {"race_id": "2026-11-25_5_8", "leg_number": 2, "start_number": 1, "predicted_prob": 1.0},
+        {"race_id": "2026-11-25_6_7", "leg_number": 1, "start_number": 1, "predicted_prob": 1.0},
+        {"race_id": "2026-11-25_6_8", "leg_number": 3, "start_number": 1, "predicted_prob": 1.0},
+    ]
+    v86_legs = legs_from_predictions(pl.DataFrame(v86_rows))
+    assert [leg.race_id for leg in v86_legs] == [
+        "2026-11-25_6_7",
+        "2026-11-25_5_8",
+        "2026-11-25_6_8",
+    ]
+    assert [leg.leg_number for leg in v86_legs] == [1, 2, 3]
