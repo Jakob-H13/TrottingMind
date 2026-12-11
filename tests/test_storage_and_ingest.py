@@ -1,0 +1,169 @@
+"""Tests for Parquet/DuckDB storage and historical ingestion orchestration."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from src.data.atg_client import AtgApiClient
+from src.data.cache import RawJsonCache
+from src.data.ingest import ingest_date_range
+from src.data.storage import RaceDataStore
+
+
+def _sample_race(
+    race_id: str, number: int, *, sport: str = "trot", with_v85: bool = False
+) -> dict[str, Any]:
+    pools_1: dict[str, Any] = {"vinnare": {"odds": 250}, "plats": {"minOdds": 120, "maxOdds": 130}}
+    pools_2: dict[str, Any] = {"vinnare": {"odds": 680}, "plats": {"minOdds": 210, "maxOdds": 240}}
+    if with_v85:
+        pools_1["V85"] = {"betDistribution": 4200}
+        pools_2["V85"] = {"betDistribution": 1500}
+
+    return {
+        "id": race_id,
+        "name": f"Race {number}",
+        "date": "2025-11-15",
+        "number": number,
+        "distance": 2140,
+        "startMethod": "auto",
+        "prize": "Pris: 100.000-50.000 kr.",
+        "sport": sport,
+        "status": "results",
+        "track": {"id": 14, "name": "Eskilstuna", "countryCode": "SE", "condition": "light"},
+        "starts": [
+            {
+                "number": 1,
+                "postPosition": 1,
+                "distance": 2140,
+                "horse": {"id": 101, "name": "Alpha", "age": 4, "sex": "gelding", "money": 300000},
+                "driver": {"id": 10, "firstName": "Örjan", "lastName": "Kihlström"},
+                "result": {
+                    "place": 1,
+                    "finishOrder": 1,
+                    "kmTime": {"minutes": 1, "seconds": 13, "tenths": 2},
+                    "finalOdds": 2.5,
+                },
+                "pools": pools_1,
+            },
+            {
+                "number": 2,
+                "postPosition": 2,
+                "distance": 2140,
+                "horse": {"id": 102, "name": "Beta", "age": 5, "sex": "mare", "money": 250000},
+                "driver": {"id": 11, "firstName": "Magnus", "lastName": "Djuse"},
+                "result": {
+                    "place": 2,
+                    "finishOrder": 2,
+                    "kmTime": {"minutes": 1, "seconds": 13, "tenths": 5},
+                    "finalOdds": 6.8,
+                },
+                "pools": pools_2,
+            },
+        ],
+    }
+
+
+def test_ingest_date_range_stores_parquet_deduplicates_and_queries_duckdb(tmp_path: Path) -> None:
+    calendar_payload = {
+        "date": "2025-11-15",
+        "tracks": [
+            {
+                "id": 14,
+                "name": "Eskilstuna",
+                "sport": "trot",
+                "countryCode": "SE",
+                "races": [
+                    {"id": "2025-11-15_14_1", "number": 1, "status": "results"},
+                    {"id": "2025-11-15_14_3", "number": 3, "status": "results"},
+                ],
+            },
+            {
+                "id": 99,
+                "name": "Bro Park",
+                "sport": "gallop",
+                "countryCode": "SE",
+                "races": [{"id": "2025-11-15_99_1", "number": 1, "status": "results"}],
+            },
+        ],
+        "games": {
+            "V85": [
+                {
+                    "id": "V85_2025-11-15_14_3",
+                    "status": "results",
+                    "tracks": [14],
+                    "races": ["2025-11-15_14_3"],
+                }
+            ]
+        },
+    }
+
+    routes: dict[str, dict[str, Any]] = {
+        "/calendar/day/2025-11-15": calendar_payload,
+        "/games/V85_2025-11-15_14_3": {
+            "id": "V85_2025-11-15_14_3",
+            "type": "V85",
+            "races": [_sample_race("2025-11-15_14_3", 3, with_v85=True)],
+        },
+        "/races/2025-11-15_14_1": _sample_race("2025-11-15_14_1", 1, with_v85=False),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/services/racinginfo/v1/api")
+        if path in routes:
+            return httpx.Response(200, json=routes[path])
+        return httpx.Response(404, json={"error": f"unexpected path {path}"})
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = AtgApiClient(
+        cache=RawJsonCache(tmp_path / "raw"),
+        http_client=http_client,
+        min_request_interval_seconds=0.0,
+    )
+    store = RaceDataStore(tmp_path / "processed")
+
+    summary = ingest_date_range(
+        date(2025, 11, 15),
+        date(2025, 11, 15),
+        client=client,
+        store=store,
+    )
+
+    assert summary.days_processed == 1
+    assert summary.games_fetched == 1
+    assert summary.races_ingested == 2
+    assert summary.starts_ingested == 4
+    assert summary.total_races_stored == 2
+    assert summary.total_starts_stored == 4
+
+    # Re-running ingestion must deduplicate cleanly without inflating row counts.
+    rerun = ingest_date_range(
+        date(2025, 11, 15),
+        date(2025, 11, 15),
+        client=client,
+        store=store,
+    )
+    assert rerun.total_races_stored == 2
+    assert rerun.total_starts_stored == 4
+
+    # Verify V85 race retained pool metadata while non-pool race was also stored.
+    result = store.query(
+        """
+        SELECT r.race_id, r.game_type, s.start_number, s.bet_distribution_pct, s.is_winner
+        FROM races r
+        JOIN starts s ON r.race_id = s.race_id
+        WHERE s.is_winner = TRUE
+        ORDER BY r.race_id
+        """
+    )
+    assert result.height == 2
+    rows = result.to_dicts()
+    assert rows[0]["race_id"] == "2025-11-15_14_1"
+    assert rows[0]["game_type"] is None
+    assert rows[0]["bet_distribution_pct"] is None
+    assert rows[1]["race_id"] == "2025-11-15_14_3"
+    assert rows[1]["game_type"] == "V85"
+    assert rows[1]["bet_distribution_pct"] == 42.0
