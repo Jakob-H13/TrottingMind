@@ -69,12 +69,11 @@ TrottingMind/
 - **ML / Data / Optimization**: Tabular ML (e.g. LightGBM / CatBoost), statistical models (e.g. conditional logit), Polars / DuckDB, NumPy / SciPy.
 - **Interface**: CLI via `typer` (for data ingestion, training, and backtesting) and **Streamlit** for the initial interactive web UI. Keep `src/ui/` thin and strictly decoupled from core domain logic in `src/models/` and `src/systems/`.
 
-> *Update exact commands below once `pyproject.toml` is initialized.*
-
-- **Install**: `uv sync` *(TBD)*
-- **Test**: `uv run pytest` *(TBD)*
-- **Lint / Format**: `uv run ruff check .` / `uv run ruff format .` *(TBD)*
-- **Type check**: `uv run pyright` *(TBD)*
+- **Install**: `uv sync`
+- **CLI**: `uv run trottingmind --help`
+- **Test**: `uv run pytest`
+- **Lint / Format**: `uv run ruff check .` / `uv run ruff format .`
+- **Type check**: `uv run pyright`
 
 ## Python Conventions
 
