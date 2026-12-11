@@ -23,7 +23,7 @@ htmlcov/
 coverage.xml
 
 # Local race data, caches, and databases
-data/
+/data/
 *.parquet
 *.duckdb
 *.duckdb.wal
