@@ -18,7 +18,6 @@ from src.data import (
     RawJsonCache,
     UpcomingGameInfo,
     fetch_upcoming_game_snapshot,
-    ingest_date_range,
     list_games_for_date,
 )
 from src.features import FeatureConfig, build_features
@@ -44,6 +43,7 @@ from src.systems import (
     optimize_system_exact,
     optimize_system_greedy,
 )
+from src.ui.ingest_runner import BackgroundIngestManager
 
 MODEL_OPTIONS: tuple[str, ...] = (
     "market_odds",
@@ -84,6 +84,11 @@ def main() -> None:
         _render_upcoming_tab(data_dir, store)
 
 
+@st.cache_resource
+def _get_ingest_manager() -> BackgroundIngestManager:
+    return BackgroundIngestManager()
+
+
 def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
     st.header("Lokal databas (Parquet)")
     races = store.load_races()
@@ -113,23 +118,51 @@ def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
         value=False,
     )
 
-    if st.button("Hämta data från ATG", type="primary"):
-        cache = RawJsonCache(data_dir / "raw")
-        with (
-            st.spinner("Hämtar data från ATG:s API..."),
-            AtgApiClient(cache=cache) as client,
-        ):
-            summary = ingest_date_range(
+    manager = _get_ingest_manager()
+    snap = manager.snapshot()
+    is_running = snap.status == "running"
+
+    if st.button("Hämta data från ATG", type="primary", disabled=is_running):
+        if end_d < start_d:
+            st.error("Slutdatum måste vara samma som eller efter startdatum.")
+        else:
+            manager.start(
+                data_dir,
                 start_d,
                 end_d,
-                client=client,
-                store=store,
                 include_all_trot_races=not pool_only,
             )
-        st.success(
-            f"Klart! Hämtade {summary.races_ingested} lopp och {summary.starts_ingested} starter "
-            f"(totalt lagrat: {summary.total_races_stored} lopp)."
+            st.rerun()
+
+    if snap.status == "running":
+        fraction = snap.days_done / snap.total_days if snap.total_days > 0 else 0.0
+        day_label = snap.current_day.isoformat() if snap.current_day else ""
+        st.progress(
+            min(1.0, max(0.0, fraction)),
+            text=(
+                f"Hämtar data i bakgrunden: dag {snap.days_done}/{snap.total_days} ({day_label})"
+            ),
         )
+        b1, b2 = st.columns(2)
+        if b1.button("Uppdatera status"):
+            st.rerun()
+        if b2.button("Avbryt inhämtning"):
+            manager.cancel()
+            st.rerun()
+        st.caption("Du kan fritt byta flik eller uppdatera sidan medan hämtningen pågår.")
+    elif snap.status == "completed" and snap.summary is not None:
+        st.success(
+            f"Klart! Hämtade {snap.summary.races_ingested} lopp och "
+            f"{snap.summary.starts_ingested} starter "
+            f"(totalt lagrat: {snap.summary.total_races_stored} lopp)."
+        )
+    elif snap.status == "cancelled" and snap.summary is not None:
+        st.warning(
+            f"Inhämtningen avbröts efter {snap.summary.days_processed} av {snap.total_days} dagar. "
+            f"Redan hämtade dagar är sparade ({snap.summary.total_races_stored} lopp lagrade)."
+        )
+    elif snap.status == "failed":
+        st.error(f"Fel vid inhämtning: {snap.error}")
 
 
 def _render_backtest_tab(store: RaceDataStore) -> None:
