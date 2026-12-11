@@ -6,28 +6,16 @@ from collections.abc import Callable
 
 from src.models.base import RaceRankingModel
 from src.models.baselines import BetDistributionBaseline, MarketOddsBaseline, UniformBaseline
-from src.models.conditional_logit import ConditionalLogitModel
-from src.models.lgbm_ranker import LightGBMRankingModel
-from src.models.time_handicap import TimeHandicapModel
+from src.models.benter import BenterRankingModel
+from src.models.fundamental import FundamentalRankingModel
 
-# Learned models default to crowd information that exists before a pool game's
-# deadline. The ``*_closing_odds`` variants also read closing win odds, which is only
-# realistic for analysis after the fact or right before a single race.
+# Learned models use only information available before a pool game's deadline.
 _FACTORIES: dict[str, Callable[[], RaceRankingModel]] = {
-    "lightgbm": lambda: LightGBMRankingModel(market="bet_distribution", name="lightgbm"),
-    "conditional_logit": lambda: ConditionalLogitModel(
-        market="bet_distribution", name="conditional_logit"
-    ),
-    "time_handicap": TimeHandicapModel,
+    "benter": lambda: BenterRankingModel(market="bet_distribution", name="benter"),
+    "fundamental": lambda: FundamentalRankingModel(name="fundamental"),
     "bet_distribution": BetDistributionBaseline,
     "market_odds": MarketOddsBaseline,
     "uniform": UniformBaseline,
-    "lightgbm_closing_odds": lambda: LightGBMRankingModel(
-        market="all", name="lightgbm_closing_odds"
-    ),
-    "conditional_logit_closing_odds": lambda: ConditionalLogitModel(
-        market="all", name="conditional_logit_closing_odds"
-    ),
 }
 
 MODEL_NAMES: tuple[str, ...] = tuple(_FACTORIES)
@@ -35,9 +23,8 @@ BASELINE_MODEL_NAMES: tuple[str, ...] = ("market_odds", "bet_distribution", "uni
 ML_MODEL_NAMES: frozenset[str] = frozenset(MODEL_NAMES) - frozenset(BASELINE_MODEL_NAMES)
 # Models that need no closing win odds, i.e. usable when building a system in advance.
 PRE_DEADLINE_MODEL_NAMES: tuple[str, ...] = (
-    "lightgbm",
-    "conditional_logit",
-    "time_handicap",
+    "benter",
+    "fundamental",
     "bet_distribution",
 )
 

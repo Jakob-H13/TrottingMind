@@ -23,14 +23,16 @@ uv sync
 
 ## Models and Market Information
 
-Historical data holds *closing* win odds, but a pool-game system is placed before the
-deadline, when the win pools are still too thin to trust. Learned models therefore come in
-two variants:
+The ML pipeline follows a two-stage Benter architecture built on dynamic Glicko-style
+strength ratings (horse, driver, trainer) and out-of-fold auxiliary outcome submodels
+(gallop risk and expected clean speed), followed by segmented softmax temperature
+calibration:
 
-- `lightgbm` / `conditional_logit` use the marking-bet distribution (*streckfördelning*)
-  plus race-card, statistics, and form features. Use these for upcoming games.
-- `lightgbm_closing_odds` / `conditional_logit_closing_odds` also read closing win odds.
-  Use these only for analysis after the fact.
+- `benter`: combines the pure fundamental model (`market="none"`) with the pre-deadline
+  marking-bet distribution (*streckfördelning*) via a chronological out-of-fold
+  conditional logit. Use this for upcoming pool games.
+- `fundamental`: pure trotting-signal GBDT trained with per-race softmax loss and zero
+  market/odds input.
 
 ## System Strategies
 

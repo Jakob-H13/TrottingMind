@@ -27,11 +27,12 @@ from src.models import (
     MODEL_NAMES,
     PRE_DEADLINE_MODEL_NAMES,
     MarketOddsBaseline,
+    RaceRankingModel,
     SplitConfig,
     chronological_split,
-    compare_models,
     create_ranking_model,
     create_ranking_models,
+    evaluate_predictions,
 )
 from src.systems import (
     DEFAULT_MAX_COUPONS,
@@ -93,6 +94,51 @@ def main() -> None:
 @st.cache_resource
 def _get_ingest_manager() -> BackgroundIngestManager:
     return BackgroundIngestManager()
+
+
+def _store_signature(processed_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """Return a lightweight signature of the processed Parquet files for cache invalidation."""
+    entries: list[tuple[str, int, int]] = []
+    for filename in ("races.parquet", "starts.parquet"):
+        path = processed_dir / filename
+        if path.exists():
+            stat = path.stat()
+            entries.append((filename, stat.st_mtime_ns, stat.st_size))
+        else:
+            entries.append((filename, 0, 0))
+    return tuple(entries)
+
+
+@st.cache_data(show_spinner=False)
+def _load_featured_dataset(
+    processed_dir_str: str,
+    signature: tuple[tuple[str, int, int], ...],
+    horse_recent_races: int = 5,
+) -> pl.DataFrame:
+    """Load processed starts/races and compute leakage-free features once per data version."""
+    del signature  # Included in the cache key to invalidate after new ingests.
+    store = RaceDataStore(Path(processed_dir_str))
+    starts = store.load_starts()
+    races = store.load_races()
+    return build_features(
+        starts,
+        races,
+        config=FeatureConfig(horse_recent_races=horse_recent_races),
+    )
+
+
+@st.cache_resource(show_spinner=False)
+def _fit_cached_model(
+    processed_dir_str: str,
+    signature: tuple[tuple[str, int, int], ...],
+    model_name: str,
+    train_end_iso: str,
+    horse_recent_races: int = 5,
+) -> RaceRankingModel:
+    """Fit a ranking model once for a given ``(dataset, model, train_end)`` combination."""
+    featured = _load_featured_dataset(processed_dir_str, signature, horse_recent_races)
+    train_df = featured.filter(pl.col("race_date") <= train_end_iso)
+    return create_ranking_model(model_name).fit(train_df)
 
 
 @st.fragment(run_every="2s")
@@ -200,7 +246,6 @@ def _render_data_tab(data_dir: Path, store: RaceDataStore) -> None:
 def _render_backtest_tab(store: RaceDataStore) -> None:
     st.header("Kronologisk backtest")
     starts = store.load_starts()
-    races = store.load_races()
     if starts.height == 0:
         st.info("Ingen lokal data finns än. Hämta historik under fliken 'Data & Inhämtning'.")
         return
@@ -217,20 +262,17 @@ def _render_backtest_tab(store: RaceDataStore) -> None:
         "Historik per häst (antal lopp)", min_value=1, max_value=30, value=5
     )
 
-    include_ml = st.checkbox("Inkludera Conditional Logit & LightGBM", value=True)
+    include_ml = st.checkbox("Inkludera ML-modeller (benter & fundamental)", value=True)
     st.caption(
-        "Modeller med suffixet `_closing_odds` använder slutodds, som inte finns när ett "
-        "system läggs i förväg. Övriga ML-modeller använder streckfördelningen."
+        "ML-modellerna använder endast information som finns före spelstopp "
+        "(dynamiska styrkeratings, delmodeller och streckfördelning)."
     )
 
     if st.button("Kör backtest", type="primary"):
         with st.spinner("Beräknar läckagefria features och utvärderar modeller..."):
+            sig = _store_signature(store.processed_dir)
             featured = (
-                build_features(
-                    starts,
-                    races,
-                    config=FeatureConfig(horse_recent_races=int(horse_recent)),
-                )
+                _load_featured_dataset(str(store.processed_dir), sig, int(horse_recent))
                 if include_ml
                 else starts
             )
@@ -238,24 +280,33 @@ def _render_backtest_tab(store: RaceDataStore) -> None:
                 featured,
                 SplitConfig(train_end_date=train_end, val_end_date=eval_end),
             )
-            results = compare_models(
-                create_ranking_models(include_ml=include_ml), split.train, split.validation
-            )
-
-        rows = [
-            {
-                "Modell": r.model_name,
-                "Lopp": r.overall_metrics.num_races,
-                "Snittrank vinnare": round(r.overall_metrics.mean_winner_rank, 2),
-                "Topp-1 (%)": round(r.overall_metrics.top_k_hit_rates.get(1, 0.0) * 100.0, 1),
-                "Topp-3 (%)": round(r.overall_metrics.top_k_hit_rates.get(3, 0.0) * 100.0, 1),
-                "Topp-5 (%)": round(r.overall_metrics.top_k_hit_rates.get(5, 0.0) * 100.0, 1),
-                "Log-loss": round(r.overall_metrics.race_log_loss, 4),
-                "Brier": round(r.overall_metrics.brier_score, 4),
-                "ECE": round(r.overall_metrics.expected_calibration_error, 4),
-            }
-            for r in results
-        ]
+            rows: list[dict[str, object]] = []
+            for model in create_ranking_models(include_ml=include_ml):
+                if model.name in ML_MODEL_NAMES:
+                    fitted = _fit_cached_model(
+                        str(store.processed_dir),
+                        sig,
+                        model.name,
+                        train_end.isoformat(),
+                        int(horse_recent),
+                    )
+                else:
+                    fitted = model.fit(split.train)
+                preds = fitted.predict_proba(split.validation)
+                m = evaluate_predictions(preds, model_name=model.name)
+                rows.append(
+                    {
+                        "Modell": model.name,
+                        "Lopp": m.num_races,
+                        "Snittrank vinnare": round(m.mean_winner_rank, 2),
+                        "Topp-1 (%)": round(m.top_k_hit_rates.get(1, 0.0) * 100.0, 1),
+                        "Topp-3 (%)": round(m.top_k_hit_rates.get(3, 0.0) * 100.0, 1),
+                        "Topp-5 (%)": round(m.top_k_hit_rates.get(5, 0.0) * 100.0, 1),
+                        "Log-loss": round(m.race_log_loss, 4),
+                        "Brier": round(m.brier_score, 4),
+                        "ECE": round(m.expected_calibration_error, 4),
+                    }
+                )
         st.dataframe(pl.DataFrame(rows), use_container_width=True)
 
 
@@ -299,6 +350,7 @@ def _render_systems_tab(store: RaceDataStore) -> None:
 
     preds = _predict_for_systems(
         model_name=str(model_name),
+        store=store,
         all_starts=starts,
         all_races=races,
         game_type=game_config.name,
@@ -429,38 +481,52 @@ def _render_upcoming_tab(data_dir: Path, store: RaceDataStore) -> None:
                 upcoming_races, upcoming_starts, snapshot_path = fetch_upcoming_game_snapshot(
                     selected_info.game_id, client=client
                 )
+            st.session_state["upcoming_snapshot"] = {
+                "game_id": selected_info.game_id,
+                "game_type": selected_info.game_type,
+                "races": upcoming_races,
+                "starts": upcoming_starts,
+                "snapshot_path": str(snapshot_path),
+            }
         except AtgApiError as exc:
             st.error(f"Kunde inte hämta omgång från ATG: {exc}")
             return
 
-        if upcoming_starts.height == 0:
-            st.warning("Omgången saknar startlista ännu.")
-            return
+    cached_snap = st.session_state.get("upcoming_snapshot")
+    if cached_snap is None or cached_snap.get("game_id") != selected_info.game_id:
+        return
 
-        game_config = get_game_type_config(selected_info.game_type)
+    upcoming_races = cached_snap["races"]
+    upcoming_starts = cached_snap["starts"]
+    snapshot_path = cached_snap["snapshot_path"]
+    if upcoming_starts.height == 0:
+        st.warning("Omgången saknar startlista ännu.")
+        return
+
+    game_config = get_game_type_config(str(cached_snap["game_type"]))
+    with st.spinner("Beräknar sannolikheter och bygger system..."):
         preds = _predict_upcoming_game(
             model_name=str(model_name),
             upcoming_starts=upcoming_starts,
             upcoming_races=upcoming_races,
             store=store,
+            cached_snap=cached_snap,
         )
-        legs = legs_from_predictions(preds)
-        if len(legs) != game_config.num_legs:
-            st.warning(
-                f"Hittade {len(legs)} av {game_config.num_legs} avdelningar med aktiva hästar."
-            )
-            return
+    legs = legs_from_predictions(preds)
+    if len(legs) != game_config.num_legs:
+        st.warning(f"Hittade {len(legs)} av {game_config.num_legs} avdelningar med aktiva hästar.")
+        return
 
-        system = build_system(
-            legs,
-            game_config,
-            max_stake_sek=float(max_stake),
-            strategy=strategy,
-            max_coupons=max_coupons,
-            game_id=selected_info.game_id,
-        )
-        st.success(f"Snapshot sparad: `{snapshot_path}`")
-        _render_system(system)
+    system = build_system(
+        legs,
+        game_config,
+        max_stake_sek=float(max_stake),
+        strategy=strategy,
+        max_coupons=max_coupons,
+        game_id=selected_info.game_id,
+    )
+    st.success(f"Snapshot sparad: `{snapshot_path}`")
+    _render_system(system)
 
 
 def _strategy_inputs(
@@ -544,20 +610,22 @@ def _render_system(
 def _predict_for_systems(
     *,
     model_name: str,
+    store: RaceDataStore,
     all_starts: pl.DataFrame,
     all_races: pl.DataFrame,
     game_type: str,
     train_end: date | None,
 ) -> pl.DataFrame:
-    model = create_ranking_model(model_name)
     if model_name not in ML_MODEL_NAMES:
+        model = create_ranking_model(model_name)
         pool_starts = all_starts.filter(pl.col("game_type") == game_type)
         pool_starts = attach_race_order_metadata(pool_starts, all_races)
         return model.fit(pool_starts).predict_proba(pool_starts)
 
     assert train_end is not None
+    sig = _store_signature(store.processed_dir)
     max_date = date.fromisoformat(str(all_starts["race_date"].max()))
-    featured = build_features(all_starts, all_races)
+    featured = _load_featured_dataset(str(store.processed_dir), sig)
     split = chronological_split(
         featured,
         SplitConfig(train_end_date=train_end, val_end_date=max_date),
@@ -565,7 +633,8 @@ def _predict_for_systems(
     eval_pool = split.validation.filter(pl.col("game_type") == game_type)
     if split.train.height == 0 or eval_pool.height == 0:
         return eval_pool
-    return model.fit(split.train).predict_proba(eval_pool)
+    fitted = _fit_cached_model(str(store.processed_dir), sig, model_name, train_end.isoformat())
+    return fitted.predict_proba(eval_pool)
 
 
 def _predict_upcoming_game(
@@ -574,34 +643,53 @@ def _predict_upcoming_game(
     upcoming_starts: pl.DataFrame,
     upcoming_races: pl.DataFrame,
     store: RaceDataStore,
+    cached_snap: dict[str, object] | None = None,
 ) -> pl.DataFrame:
-    model = create_ranking_model(model_name)
     if model_name not in ML_MODEL_NAMES:
+        model = create_ranking_model(model_name)
         enriched = attach_race_order_metadata(upcoming_starts, upcoming_races)
         return model.fit(enriched).predict_proba(enriched)
 
-    hist_starts = store.load_starts()
-    hist_races = store.load_races()
-    upcoming_min_date = str(upcoming_starts["race_date"].min())
-    train_starts = hist_starts.filter(pl.col("race_date") < upcoming_min_date)
-    if train_starts.height == 0:
-        st.warning("Ingen historik före omgångens datum — faller tillbaka på market_odds.")
-        return MarketOddsBaseline().fit(upcoming_starts).predict_proba(upcoming_starts)
+    sig = _store_signature(store.processed_dir)
+    cached_eval = cached_snap.get("eval_featured") if cached_snap is not None else None
+    cached_cutoff = cached_snap.get("train_cutoff") if cached_snap is not None else None
+    if (
+        cached_snap is not None
+        and cached_snap.get("eval_featured_sig") == sig
+        and isinstance(cached_eval, pl.DataFrame)
+        and isinstance(cached_cutoff, str)
+    ):
+        eval_featured = cached_eval
+        train_cutoff = cached_cutoff
+    else:
+        hist_starts = store.load_starts()
+        hist_races = store.load_races()
+        upcoming_min_date = str(upcoming_starts["race_date"].min())
+        train_starts = hist_starts.filter(pl.col("race_date") < upcoming_min_date)
+        if train_starts.height == 0:
+            st.warning("Ingen historik före omgångens datum — faller tillbaka på market_odds.")
+            return MarketOddsBaseline().fit(upcoming_starts).predict_proba(upcoming_starts)
 
-    combined_starts = pl.concat([train_starts, upcoming_starts], how="vertical")
-    combined_races = (
-        pl.concat(
-            [hist_races.filter(pl.col("race_date") < upcoming_min_date), upcoming_races],
-            how="vertical",
+        train_cutoff = str(train_starts["race_date"].max())
+        combined_starts = pl.concat([train_starts, upcoming_starts], how="vertical")
+        combined_races = (
+            pl.concat(
+                [hist_races.filter(pl.col("race_date") < upcoming_min_date), upcoming_races],
+                how="vertical",
+            )
+            if hist_races.height > 0
+            else upcoming_races
         )
-        if hist_races.height > 0
-        else upcoming_races
-    )
-    featured = build_features(combined_starts, combined_races)
-    train_featured = featured.filter(pl.col("race_date") < upcoming_min_date)
-    upcoming_ids = set(upcoming_starts["race_id"].unique().to_list())
-    eval_featured = featured.filter(pl.col("race_id").is_in(list(upcoming_ids)))
-    return model.fit(train_featured).predict_proba(eval_featured)
+        featured = build_features(combined_starts, combined_races)
+        upcoming_ids = list(upcoming_starts["race_id"].unique().to_list())
+        eval_featured = featured.filter(pl.col("race_id").is_in(upcoming_ids))
+        if cached_snap is not None:
+            cached_snap["eval_featured"] = eval_featured
+            cached_snap["eval_featured_sig"] = sig
+            cached_snap["train_cutoff"] = train_cutoff
+
+    fitted = _fit_cached_model(str(store.processed_dir), sig, model_name, train_cutoff)
+    return fitted.predict_proba(eval_featured)
 
 
 def _format_upcoming_label(game: UpcomingGameInfo) -> str:

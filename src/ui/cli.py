@@ -195,8 +195,8 @@ def run_baseline_backtest(
         typer.Option(
             "--include-ml",
             help=(
-                "Bygg läckagefria features och utvärdera även Conditional Logit och LightGBM "
-                "(med streckfördelning respektive slutodds som marknadsinformation)."
+                "Bygg läckagefria features (inkl. dynamiska styrkeratings) och utvärdera "
+                "även den fundamentala modellen och Benters tvåstegsmodell."
             ),
         ),
     ] = False,
@@ -277,7 +277,7 @@ def run_system_backtest(
         bool,
         typer.Option(
             "--include-ml",
-            help="Utvärdera även Conditional Logit och LightGBM som rankingmodell.",
+            help="Utvärdera även Benter-modellen och den fundamentala modellen som rankingmodell.",
         ),
     ] = False,
     data_dir: Annotated[
