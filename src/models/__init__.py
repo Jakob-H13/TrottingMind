@@ -13,8 +13,21 @@ from src.models.baselines import BetDistributionBaseline, MarketOddsBaseline, Un
 from src.models.conditional_logit import ConditionalLogitModel
 from src.models.lgbm_ranker import LightGBMRankingModel
 from src.models.metrics import RankingMetrics, evaluate_predictions
+from src.models.registry import (
+    BASELINE_MODEL_NAMES,
+    ML_MODEL_NAMES,
+    MODEL_NAMES,
+    PRE_DEADLINE_MODEL_NAMES,
+    create_ranking_model,
+    create_ranking_models,
+)
+from src.models.time_handicap import TimeHandicapModel, TimeModelConfig
 
 __all__ = [
+    "BASELINE_MODEL_NAMES",
+    "ML_MODEL_NAMES",
+    "MODEL_NAMES",
+    "PRE_DEADLINE_MODEL_NAMES",
     "BacktestResult",
     "BetDistributionBaseline",
     "ChronologicalSplit",
@@ -24,9 +37,13 @@ __all__ = [
     "RaceRankingModel",
     "RankingMetrics",
     "SplitConfig",
+    "TimeHandicapModel",
+    "TimeModelConfig",
     "UniformBaseline",
     "chronological_split",
     "compare_models",
+    "create_ranking_model",
+    "create_ranking_models",
     "evaluate_predictions",
     "normalize_race_probabilities",
     "run_backtest",

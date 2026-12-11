@@ -93,6 +93,47 @@ class BettingSystem:
         return sum(1 for leg in self.legs if leg.num_selected == 1)
 
 
+@dataclass(frozen=True)
+class MultiCouponSystem:
+    """Several rectangular coupons that never share a row, played together.
+
+    Splitting the stake over disjoint coupons lets the system follow the most
+    probable rows instead of paying for every combination of the selected horses.
+    """
+
+    game_config: GameTypeConfig
+    coupons: tuple[BettingSystem, ...]
+    game_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.coupons:
+            raise ValueError("A multi-coupon system needs at least one coupon")
+
+    @property
+    def num_rows(self) -> int:
+        return sum(coupon.num_rows for coupon in self.coupons)
+
+    @property
+    def stake_sek(self) -> float:
+        return self.game_config.stake_for_rows(self.num_rows)
+
+    @property
+    def expected_hit_prob(self) -> float:
+        """Probability of all legs right; coupons are disjoint, so their chances add up."""
+        return min(1.0, sum(coupon.expected_hit_prob for coupon in self.coupons))
+
+    @property
+    def num_bankers(self) -> int:
+        """Legs where every coupon plays the same single horse."""
+        num_legs = len(self.coupons[0].legs)
+        return sum(
+            1
+            for leg_idx in range(num_legs)
+            if len({coupon.legs[leg_idx].start_numbers for coupon in self.coupons}) == 1
+            and self.coupons[0].legs[leg_idx].num_selected == 1
+        )
+
+
 def attach_race_order_metadata(
     starts: pl.DataFrame,
     races: pl.DataFrame | None,

@@ -12,20 +12,23 @@ from typing import Annotated
 import typer
 
 from src import __version__
-from src.data import AtgApiClient, RaceDataStore, RawJsonCache, ingest_date_range
+from src.data import (
+    AtgApiClient,
+    RaceDataStore,
+    RawJsonCache,
+    ingest_date_range,
+    rebuild_from_cache,
+)
 from src.features import FeatureConfig, build_features
 from src.models import (
-    BetDistributionBaseline,
-    ConditionalLogitModel,
-    LightGBMRankingModel,
-    MarketOddsBaseline,
-    RaceRankingModel,
     SplitConfig,
-    UniformBaseline,
     chronological_split,
     compare_models,
+    create_ranking_models,
 )
 from src.systems import (
+    DEFAULT_MAX_COUPONS,
+    OPTIMIZATION_STRATEGIES,
     OptimizationStrategy,
     attach_race_order_metadata,
     backtest_system_builder,
@@ -132,6 +135,25 @@ def ingest_history(
     )
 
 
+@ingest_app.command("rebuild")
+def ingest_rebuild(
+    data_dir: Annotated[
+        Path,
+        typer.Option("--data-dir", help="Rotmapp för rådata och bearbetad Parquet-data."),
+    ] = Path("data"),
+) -> None:
+    """Bygg om Parquet-datat från den lokala råcachen utan API-anrop."""
+    summary = rebuild_from_cache(
+        cache=RawJsonCache(data_dir / "raw"),
+        store=RaceDataStore(data_dir / "processed"),
+    )
+    typer.echo(
+        f"Klart: {summary.days_processed} dagar, {summary.races_ingested} lopp, "
+        f"{summary.starts_ingested} starter ombyggda "
+        f"(totalt: {summary.total_races_stored} lopp, {summary.total_starts_stored} starter)."
+    )
+
+
 @ingest_app.command("snapshot")
 def ingest_snapshot(
     game_id: Annotated[
@@ -172,7 +194,10 @@ def run_baseline_backtest(
         bool,
         typer.Option(
             "--include-ml",
-            help="Bygg läckagefria features och utvärdera även Conditional Logit och LightGBM.",
+            help=(
+                "Bygg läckagefria features och utvärdera även Conditional Logit och LightGBM "
+                "(med streckfördelning respektive slutodds som marknadsinformation)."
+            ),
         ),
     ] = False,
     data_dir: Annotated[
@@ -199,14 +224,9 @@ def run_baseline_backtest(
         ),
     )
 
-    models: list[RaceRankingModel] = [
-        MarketOddsBaseline(),
-        BetDistributionBaseline(),
-        UniformBaseline(),
-    ]
-    if include_ml:
-        models.extend([ConditionalLogitModel(), LightGBMRankingModel(random_state=42)])
-    results = compare_models(models, split.train, split.validation)
+    results = compare_models(
+        create_ranking_models(include_ml=include_ml), split.train, split.validation
+    )
 
     typer.echo(
         f"Backtest ({train_end} < datum <= {eval_end}) — "
@@ -217,7 +237,7 @@ def run_baseline_backtest(
         top1 = m.top_k_hit_rates.get(1, float("nan")) * 100.0
         top3 = m.top_k_hit_rates.get(3, float("nan")) * 100.0
         typer.echo(
-            f"  {res.model_name:<18} | snittrank: {m.mean_winner_rank:.2f} "
+            f"  {res.model_name:<30} | snittrank: {m.mean_winner_rank:.2f} "
             f"| topp-1: {top1:5.1f}% | topp-3: {top3:5.1f}% "
             f"| log-loss: {m.race_log_loss:.3f} | Brier: {m.brier_score:.4f} "
             f"| ECE: {m.expected_calibration_error:.4f}"
@@ -244,18 +264,34 @@ def run_system_backtest(
     ],
     strategy: Annotated[
         str,
-        typer.Option("--strategy", help="Optimeringsstrategi: exact eller greedy."),
-    ] = "exact",
+        typer.Option(
+            "--strategy",
+            help="Optimeringsstrategi: multi_coupon (flera kuponger), exact eller greedy.",
+        ),
+    ] = "multi_coupon",
+    max_coupons: Annotated[
+        int,
+        typer.Option("--max-coupons", help="Max antal kuponger för strategin multi_coupon."),
+    ] = DEFAULT_MAX_COUPONS,
+    include_ml: Annotated[
+        bool,
+        typer.Option(
+            "--include-ml",
+            help="Utvärdera även Conditional Logit och LightGBM som rankingmodell.",
+        ),
+    ] = False,
     data_dir: Annotated[
         Path,
         typer.Option("--data-dir", help="Rotmapp för bearbetad Parquet-data."),
     ] = Path("data"),
 ) -> None:
     """Utvärdera systembyggaren (alla rätt mot insats) på historisk Parquet-data."""
-    if strategy not in ("exact", "greedy"):
-        typer.echo("Ogiltig strategi. Välj 'exact' eller 'greedy'.")
+    typed_strategy: OptimizationStrategy | None = next(
+        (s for s in OPTIMIZATION_STRATEGIES if s == strategy), None
+    )
+    if typed_strategy is None:
+        typer.echo(f"Ogiltig strategi. Välj någon av: {', '.join(OPTIMIZATION_STRATEGIES)}.")
         raise typer.Exit(code=1)
-    typed_strategy: OptimizationStrategy = "exact" if strategy == "exact" else "greedy"
 
     game_config = get_game_type_config(game_type)
     store = RaceDataStore(data_dir / "processed")
@@ -263,22 +299,20 @@ def run_system_backtest(
     if starts.height == 0:
         typer.echo("Ingen lokal data hittades. Kör 'trottingmind ingest history' först.")
         raise typer.Exit(code=1)
-    starts = attach_race_order_metadata(starts, store.load_races())
+    races = store.load_races()
+    dataset = build_features(starts, races, config=FeatureConfig()) if include_ml else starts
+    dataset = attach_race_order_metadata(dataset, races)
 
     split = chronological_split(
-        starts,
+        dataset,
         SplitConfig(
             train_end_date=date.fromisoformat(train_end),
             val_end_date=date.fromisoformat(eval_end),
         ),
     )
-
-    models: list[RaceRankingModel] = [
-        MarketOddsBaseline(),
-        BetDistributionBaseline(),
-        UniformBaseline(),
-    ]
-    ranking_results = compare_models(models, split.train, split.validation)
+    ranking_results = compare_models(
+        create_ranking_models(include_ml=include_ml), split.train, split.validation
+    )
 
     typer.echo(
         f"System-backtest {game_config.name} (max insats {max_stake:.0f} kr, "
@@ -290,17 +324,19 @@ def run_system_backtest(
             game_config,
             max_stake_sek=max_stake,
             strategy=typed_strategy,
+            max_coupons=max_coupons,
         )
         if sys_metrics.num_games == 0:
-            typer.echo(f"  {res.model_name:<18} | 0 kompletta {game_config.name}-omgångar")
+            typer.echo(f"  {res.model_name:<30} | 0 kompletta {game_config.name}-omgångar")
             continue
         typer.echo(
-            f"  {res.model_name:<18} | omgångar: {sys_metrics.num_games:3d} "
+            f"  {res.model_name:<30} | omgångar: {sys_metrics.num_games:3d} "
             f"| alla rätt: {sys_metrics.full_ticket_hits}/{sys_metrics.num_games} "
             f"({sys_metrics.full_ticket_hit_rate * 100:5.1f}%) "
             f"| förväntad: {sys_metrics.avg_expected_hit_prob * 100:5.1f}% "
             f"| snitt rätt: {sys_metrics.avg_legs_correct:.2f}/{game_config.num_legs} "
-            f"| snittinsats: {sys_metrics.avg_stake_sek:.1f} kr"
+            f"| snittinsats: {sys_metrics.avg_stake_sek:.1f} kr "
+            f"| kuponger: {sys_metrics.avg_coupons:.1f}"
         )
 
 

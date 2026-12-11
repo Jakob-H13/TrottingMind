@@ -11,7 +11,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
-from src.data.schemas import GameResponse, RaceData
+from src.data.schemas import GameResponse, PeriodStatistics, RaceData
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +50,16 @@ RACES_SCHEMA: dict[str, pl.DataType] = {
     "track_condition": pl.String(),
     "prize_text": pl.String(),
     "first_prize_sek": pl.Int64(),
+    "is_spartrappa": pl.Boolean(),
     "num_starts": pl.Int64(),
 }
+
+# Pre-race statistics snapshots reported by ATG (verified to exclude the race itself).
+_PERIOD_STATS: tuple[str, ...] = ("starts", "wins", "seconds", "thirds", "earnings_sek")
+_HORSE_PERIODS: tuple[str, ...] = ("life", "year", "prev_year")
+_PERSON_PERIODS: tuple[str, ...] = ("year", "prev_year")
+RECORD_START_METHODS: tuple[str, ...] = ("auto", "volte")
+RECORD_DISTANCE_CLASSES: tuple[str, ...] = ("short", "medium", "long")
 
 STARTS_SCHEMA: dict[str, pl.DataType] = {
     "race_id": pl.String(),
@@ -95,6 +103,23 @@ STARTS_SCHEMA: dict[str, pl.DataType] = {
     "prize_money_sek": pl.Int64(),
     "final_odds": pl.Float64(),
     "is_winner": pl.Boolean(),
+    **{f"horse_{period}_{stat}": pl.Int64() for period in _HORSE_PERIODS for stat in _PERIOD_STATS},
+    "horse_start_points": pl.Int64(),
+    "horse_last5_avg_odds": pl.Float64(),
+    **{
+        f"horse_record_{method}_{dist}_seconds": pl.Float64()
+        for method in RECORD_START_METHODS
+        for dist in RECORD_DISTANCE_CLASSES
+    },
+    "horse_home_track_id": pl.Int64(),
+    **{
+        f"{person}_{period}_{stat}": pl.Int64()
+        for person in ("driver", "trainer")
+        for period in _PERSON_PERIODS
+        for stat in _PERIOD_STATS
+    },
+    "driver_home_track_id": pl.Int64(),
+    "trainer_home_track_id": pl.Int64(),
 }
 
 
@@ -316,6 +341,7 @@ def _race_to_row(
         "track_condition": track.condition if track else None,
         "prize_text": race.prize,
         "first_prize_sek": race.first_prize_sek(),
+        "is_spartrappa": race.is_spartrappa(),
         "num_starts": len(race.starts),
     }
 
@@ -328,6 +354,10 @@ def _starts_to_rows(
     leg_number: int | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    race_year = _race_year(race.date)
+    # A finished race lists no placing for disqualified or unplaced starters; they still
+    # ran and lost, so they must be labelled as non-winners rather than dropped.
+    race_has_winner = any(s.result is not None and s.result.place == 1 for s in race.starts)
     for start in race.starts:
         horse = start.horse
         shoes = horse.shoes if horse else None
@@ -337,9 +367,19 @@ def _starts_to_rows(
         driver = start.driver
         result = start.result
         place_min, place_max = start.place_odds()
+        scratched = bool(start.scratched or start.out)
         is_winner: bool | None = None
         if result is not None and (result.place is not None or result.finish_order is not None):
             is_winner = result.place == 1
+        elif race_has_winner and not scratched:
+            is_winner = False
+
+        horse_stats = horse.statistics if horse else None
+        horse_years = horse_stats.years if horse_stats else {}
+        life = horse_stats.life if horse_stats else None
+        last_five = horse_stats.last_five_starts if horse_stats else None
+        driver_years = driver.statistics.years if driver and driver.statistics else {}
+        trainer_years = trainer.statistics.years if trainer and trainer.statistics else {}
 
         rows.append(
             {
@@ -351,7 +391,7 @@ def _starts_to_rows(
                 "start_number": start.number,
                 "post_position": start.post_position,
                 "distance": start.distance,
-                "scratched": bool(start.scratched or start.out),
+                "scratched": scratched,
                 "horse_id": horse.id if horse else None,
                 "horse_name": horse.name if horse else None,
                 "horse_age": horse.age if horse else None,
@@ -388,6 +428,65 @@ def _starts_to_rows(
                 "prize_money_sek": result.prize_money if result else None,
                 "final_odds": result.final_odds if result else None,
                 "is_winner": is_winner,
+                **_period_columns("horse_life", life),
+                **_period_columns("horse_year", _year_stats(horse_years, race_year)),
+                **_period_columns("horse_prev_year", _year_stats(horse_years, race_year, -1)),
+                "horse_start_points": life.start_points if life else None,
+                "horse_last5_avg_odds": (
+                    round(last_five.average_odds / 100.0, 2)
+                    if last_five and last_five.average_odds
+                    else None
+                ),
+                **{
+                    f"horse_record_{method}_{dist}_seconds": (
+                        life.best_record_seconds(start_method=method, distance=dist)
+                        if life
+                        else None
+                    )
+                    for method in RECORD_START_METHODS
+                    for dist in RECORD_DISTANCE_CLASSES
+                },
+                "horse_home_track_id": (
+                    horse.home_track.id if horse and horse.home_track else None
+                ),
+                **_period_columns("driver_year", _year_stats(driver_years, race_year)),
+                **_period_columns("driver_prev_year", _year_stats(driver_years, race_year, -1)),
+                **_period_columns("trainer_year", _year_stats(trainer_years, race_year)),
+                **_period_columns("trainer_prev_year", _year_stats(trainer_years, race_year, -1)),
+                "driver_home_track_id": (
+                    driver.home_track.id if driver and driver.home_track else None
+                ),
+                "trainer_home_track_id": (
+                    trainer.home_track.id if trainer and trainer.home_track else None
+                ),
             }
         )
     return rows
+
+
+def _race_year(race_date: str) -> int | None:
+    head = race_date[:4]
+    return int(head) if head.isdigit() else None
+
+
+def _year_stats(
+    years: dict[str, PeriodStatistics],
+    race_year: int | None,
+    offset: int = 0,
+) -> PeriodStatistics | None:
+    """Return statistics for the race's calendar year shifted by ``offset`` years."""
+    if race_year is None:
+        return None
+    return years.get(str(race_year + offset))
+
+
+def _period_columns(prefix: str, stats: PeriodStatistics | None) -> dict[str, int | None]:
+    if stats is None:
+        return {f"{prefix}_{stat}": None for stat in _PERIOD_STATS}
+    return {
+        f"{prefix}_starts": stats.starts,
+        f"{prefix}_wins": stats.placed(1),
+        f"{prefix}_seconds": stats.placed(2),
+        f"{prefix}_thirds": stats.placed(3),
+        f"{prefix}_earnings_sek": stats.earnings_sek(),
+    }

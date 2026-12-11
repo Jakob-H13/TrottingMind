@@ -1,43 +1,176 @@
-"""Leakage-free feature engineering pipeline for trotting races."""
+"""Leakage-free feature engineering pipeline for trotting races.
+
+Features come from three sources, all known before post time:
+
+- the race card and ATG's pre-race statistics snapshot (horse, driver, trainer),
+- crowd opinion (win odds and marking-bet distribution),
+- form derived from strictly earlier races in the local dataset.
+
+Unknown values are left null so models can treat "missing" explicitly instead of
+confusing it with a real value.
+"""
 
 from __future__ import annotations
 
-import math
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 
 import numpy as np
 import polars as pl
 
-FEATURE_COLUMNS: tuple[str, ...] = (
+MarketInfo = Literal["all", "bet_distribution", "none"]
+
+# Win-odds features. Historical rows hold *closing* odds; long before post time the
+# win pool is too thin for these to be reliable.
+ODDS_FEATURES: tuple[str, ...] = (
     "feat_log_implied_prob",
-    "feat_bet_dist_prob",
+    "feat_log_implied_fav_ratio",
+    "feat_bet_dist_vs_odds",
+)
+# Crowd features that stay usable before a pool game's deadline: the marking-bet
+# distribution, with win odds standing in only for races outside any pool game.
+PRE_DEADLINE_CROWD_FEATURES: tuple[str, ...] = (
+    "feat_log_bet_dist_prob",
+    "feat_log_odds_prob_no_pool",
+    "feat_log_crowd_fav_ratio",
+)
+CONTEXT_FEATURES: tuple[str, ...] = (
+    "feat_field_size",
+    "feat_is_auto_start",
+    "feat_race_distance",
+    "feat_log_first_prize",
+    "feat_has_bet_dist",
+)
+CARD_FEATURES: tuple[str, ...] = (
     "feat_post_position",
     "feat_distance_handicap",
-    "feat_field_size",
-    "feat_log_first_prize",
-    "feat_is_auto_start",
     "feat_horse_age",
+    "feat_is_mare",
     "feat_log_horse_money",
     "feat_horse_money_zscore",
+    "feat_horse_record",
     "feat_horse_record_diff",
+    "feat_cond_record",
     "feat_barefoot_front",
     "feat_barefoot_back",
     "feat_shoe_changed",
     "feat_american_sulky",
     "feat_sulky_changed",
+    "feat_horse_home_track",
+    "feat_driver_home_track",
+)
+STATISTICS_FEATURES: tuple[str, ...] = (
+    "feat_life_starts_log",
+    "feat_life_win_rate",
+    "feat_life_top3_rate",
+    "feat_log_earnings_per_start",
+    "feat_recent_starts_log",
+    "feat_recent_win_rate",
+    "feat_recent_top3_rate",
+    "feat_recent_log_earnings_per_start",
+    "feat_log_last5_avg_odds",
+    "feat_driver_stat_starts_log",
+    "feat_driver_stat_win_rate",
+    "feat_driver_stat_top3_rate",
+    "feat_driver_stat_log_earnings_per_start",
+    "feat_trainer_stat_starts_log",
+    "feat_trainer_stat_win_rate",
+    "feat_trainer_stat_top3_rate",
+)
+HISTORY_FEATURES: tuple[str, ...] = (
     "feat_horse_prior_starts",
     "feat_horse_win_rate",
     "feat_horse_top3_rate",
     "feat_horse_gallop_rate",
     "feat_horse_avg_km_time",
+    "feat_horse_avg_rel_km_time",
+    "feat_horse_avg_finish_pct",
+    "feat_horse_avg_log_implied",
+    "feat_horse_market_resid",
     "feat_days_since_last_race",
+    "feat_driver_changed",
     "feat_driver_win_rate",
     "feat_driver_top3_rate",
+    "feat_driver_market_resid",
     "feat_trainer_win_rate",
     "feat_trainer_top3_rate",
+    "feat_trainer_market_resid",
+    "feat_post_win_rate",
+    "feat_post_market_resid",
 )
+# Features that also get a race-relative version (value minus the race mean over
+# active starters), which tree models cannot derive from a single row.
+RELATIVE_BASES: tuple[str, ...] = (
+    "feat_horse_age",
+    "feat_log_horse_money",
+    "feat_cond_record",
+    "feat_life_win_rate",
+    "feat_life_top3_rate",
+    "feat_log_earnings_per_start",
+    "feat_recent_win_rate",
+    "feat_recent_top3_rate",
+    "feat_recent_log_earnings_per_start",
+    "feat_log_last5_avg_odds",
+    "feat_driver_stat_win_rate",
+    "feat_trainer_stat_win_rate",
+    "feat_horse_win_rate",
+    "feat_horse_avg_rel_km_time",
+    "feat_horse_avg_finish_pct",
+    "feat_horse_avg_log_implied",
+    "feat_days_since_last_race",
+)
+RELATIVE_FEATURES: tuple[str, ...] = tuple(f"{name}_rel" for name in RELATIVE_BASES)
+TIME_MODEL_FEATURES: tuple[str, ...] = (
+    "feat_conv_km_time",
+    "feat_conv_record_time",
+    "feat_handicap_penalty_sec",
+    "feat_log_start_points",
+    "feat_first_barefoot_all",
+    "feat_trainer_changed",
+    "feat_won_last_race",
+    "feat_poor_last_race",
+    "feat_is_spartrappa",
+)
+
+_NON_MARKET_FEATURES: tuple[str, ...] = (
+    *CONTEXT_FEATURES,
+    *CARD_FEATURES,
+    *STATISTICS_FEATURES,
+    *HISTORY_FEATURES,
+)
+FEATURE_COLUMNS: tuple[str, ...] = (
+    *ODDS_FEATURES,
+    *PRE_DEADLINE_CROWD_FEATURES,
+    *_NON_MARKET_FEATURES,
+    *RELATIVE_FEATURES,
+    *TIME_MODEL_FEATURES,
+)
+
+
+def feature_columns(
+    market: MarketInfo = "all",
+    *,
+    include_relative: bool = True,
+) -> tuple[str, ...]:
+    """Return the feature set for a given level of crowd information.
+
+    - ``"all"``: win odds and marking-bet distribution (closing-odds analysis).
+    - ``"bet_distribution"``: marking-bet distribution only, for building a system
+      before the deadline when win odds are not yet meaningful.
+    - ``"none"``: no crowd information at all.
+    """
+    if market == "all":
+        crowd: tuple[str, ...] = (*ODDS_FEATURES, "feat_log_bet_dist_prob")
+    elif market == "bet_distribution":
+        crowd = PRE_DEADLINE_CROWD_FEATURES
+    elif market == "none":
+        crowd = ()
+    else:
+        raise ValueError(f"Unknown market information level: {market}")
+    relative = RELATIVE_FEATURES if include_relative else ()
+    return (*crowd, *_NON_MARKET_FEATURES, *relative)
 
 
 @dataclass(frozen=True)
@@ -49,18 +182,117 @@ class FeatureConfig:
     driver_lookback_days: int = 365
     trainer_lookback_days: int = 365
     prior_strength: float = 5.0
+    person_prior_strength: float = 30.0
+    post_prior_strength: float = 50.0
     default_win_prior: float = 0.08
     default_top3_prior: float = 0.25
     default_gallop_prior: float = 0.15
+    short_distance_below_m: int = 2000
+    long_distance_from_m: int = 2600
+    min_bet_distribution_pct: float = 0.005
 
 
-@dataclass(frozen=True)
-class _HistoryEntry:
-    race_date: date
-    is_winner: int
-    is_top3: int
-    galloped: int
-    km_time_seconds: float | None
+_STAT_PERIOD_FIELDS: tuple[str, ...] = ("starts", "wins", "seconds", "thirds", "earnings_sek")
+_RECORD_COLUMNS: tuple[str, ...] = tuple(
+    f"horse_record_{method}_{dist}_seconds"
+    for method in ("auto", "volte")
+    for dist in ("short", "medium", "long")
+)
+# Raw input columns the pipeline reads; missing ones are treated as entirely null.
+_INPUT_COLUMNS: dict[str, pl.DataType] = {
+    "start_number": pl.Int64(),
+    "post_position": pl.Int64(),
+    "distance": pl.Int64(),
+    "scratched": pl.Boolean(),
+    "game_type": pl.String(),
+    "horse_id": pl.Int64(),
+    "horse_name": pl.String(),
+    "horse_age": pl.Int64(),
+    "horse_sex": pl.String(),
+    "horse_money_sek": pl.Int64(),
+    "horse_record_seconds": pl.Float64(),
+    "front_shoe": pl.Boolean(),
+    "front_shoe_changed": pl.Boolean(),
+    "back_shoe": pl.Boolean(),
+    "back_shoe_changed": pl.Boolean(),
+    "sulky_type_code": pl.String(),
+    "sulky_type_changed": pl.Boolean(),
+    "driver_id": pl.Int64(),
+    "driver_name": pl.String(),
+    "trainer_id": pl.Int64(),
+    "trainer_name": pl.String(),
+    "win_odds": pl.Float64(),
+    "final_odds": pl.Float64(),
+    "bet_distribution_pct": pl.Float64(),
+    "place": pl.Int64(),
+    "finish_order": pl.Int64(),
+    "km_time_seconds": pl.Float64(),
+    "galloped": pl.Boolean(),
+    "is_winner": pl.Boolean(),
+    "horse_start_points": pl.Int64(),
+    "horse_last5_avg_odds": pl.Float64(),
+    "horse_home_track_id": pl.Int64(),
+    "driver_home_track_id": pl.Int64(),
+    "first_prize_sek": pl.Int64(),
+    "start_method": pl.String(),
+    "track_id": pl.Int64(),
+    "track_condition": pl.String(),
+    "is_spartrappa": pl.Boolean(),
+    **{
+        f"{entity}_{period}_{field}": pl.Int64()
+        for entity, periods in (
+            ("horse", ("life", "year", "prev_year")),
+            ("driver", ("year", "prev_year")),
+            ("trainer", ("year", "prev_year")),
+        )
+        for period in periods
+        for field in _STAT_PERIOD_FIELDS
+    },
+    **{name: pl.Float64() for name in _RECORD_COLUMNS},
+}
+_RACE_JOIN_COLUMNS: tuple[str, ...] = (
+    "first_prize_sek",
+    "start_method",
+    "track_id",
+    "track_condition",
+    "is_spartrappa",
+    "scheduled_start_time",
+    "race_number",
+    "leg_number",
+)
+# ATG encodes non-finishers with large finish-order codes; real positions are small.
+_MAX_VALID_FINISH_ORDER = 30
+_MIN_KM_TIME_SECONDS = 55.0
+_MAX_KM_TIME_SECONDS = 200.0
+VOLTE_TO_AUTO_SECONDS = -0.6
+
+
+def distance_to_2140_offset(distance_m: float) -> float:
+    """Seconds added to a km-time at ``distance_m`` to convert it to a 2140m equivalent.
+
+    Uses standard Swedish trotting conversions (1640 = 2140 - 1.5, 2640 = 2140 + 1.0,
+    3140 = 2640 + 0.5) with piecewise linear interpolation between anchor distances.
+    """
+    if distance_m <= 1640.0:
+        return 1.5
+    if distance_m <= 2140.0:
+        return 1.5 * (2140.0 - distance_m) / 500.0
+    if distance_m <= 2640.0:
+        return -1.0 * (distance_m - 2140.0) / 500.0
+    if distance_m <= 3140.0:
+        return -1.0 - 0.5 * (distance_m - 2640.0) / 500.0
+    return -1.5
+
+
+def handicap_penalty_per_20m(race_distance_m: float) -> float:
+    """Extra km-time seconds required per 20m handicap at ``race_distance_m``."""
+    if race_distance_m < 1900.0:
+        return 0.9
+    if race_distance_m < 2400.0:
+        return 0.7
+    if race_distance_m < 2900.0:
+        return 0.6
+    return 0.5
 
 
 def build_features(
@@ -71,9 +303,9 @@ def build_features(
 ) -> pl.DataFrame:
     """Compute strictly leakage-free pre-race and historical features for ``starts``.
 
-    All historical horse, driver, and trainer statistics for a race on ``race_date``
-    are computed exclusively from completed non-scratched starts with
-    ``prior_race_date < race_date`` within the configured lookback windows.
+    All form statistics for a race on ``race_date`` are computed exclusively from
+    completed non-scratched starts with ``prior_race_date < race_date`` within the
+    configured lookback windows.
     """
     cfg = config or FeatureConfig()
     if starts.height == 0:
@@ -84,219 +316,486 @@ def build_features(
     df = starts
     if races is not None and races.height > 0:
         race_cols = [
-            col
-            for col in (
-                "race_id",
-                "first_prize_sek",
-                "start_method",
-                "scheduled_start_time",
-                "race_number",
-                "leg_number",
-            )
-            if col in races.columns and (col == "race_id" or col not in df.columns)
+            col for col in _RACE_JOIN_COLUMNS if col in races.columns and col not in df.columns
         ]
-        if len(race_cols) > 1:
+        if race_cols:
             df = df.join(
-                races.select(race_cols).unique(subset=["race_id"]), on="race_id", how="left"
+                races.select(["race_id", *race_cols]).unique(subset=["race_id"]),
+                on="race_id",
+                how="left",
             )
 
-    df = _add_prerace_features(df)
+    placeholders = [name for name in _INPUT_COLUMNS if name not in df.columns]
+    df = df.with_columns(
+        [pl.lit(None, dtype=_INPUT_COLUMNS[name]).alias(name) for name in placeholders]
+    )
+
+    df = _add_prerace_features(df, cfg)
     df = _add_historical_features(df, cfg)
-    return df
+    df = _add_relative_features(df)
+    return df.drop([*placeholders, "_active", "_implied_prob"])
 
 
-def _add_prerace_features(starts: pl.DataFrame) -> pl.DataFrame:
-    """Add market, draw, race-context, and equipment features known before post time."""
+def _positive(expr: pl.Expr) -> pl.Expr:
+    return expr.is_finite() & (expr > 0.0)
+
+
+def _smoothed_rate_expr(
+    successes: pl.Expr, total: pl.Expr, prior: float, strength: float
+) -> pl.Expr:
+    """Shrink ``successes / total`` towards ``prior``; null when ``total`` is unknown."""
+    total_f = total.cast(pl.Float64)
+    # Foreign statistics occasionally report more placings than starts.
+    capped = pl.min_horizontal(successes.fill_null(0).cast(pl.Float64), total_f)
+    return (capped + strength * prior) / (total_f + strength)
+
+
+def _log_earnings_per_start(earnings: pl.Expr, starts: pl.Expr) -> pl.Expr:
+    return (
+        pl.when(starts > 0)
+        .then((earnings.fill_null(0).cast(pl.Float64) / starts.cast(pl.Float64)).log1p())
+        .otherwise(None)
+    )
+
+
+def _plausible_km_time(expr: pl.Expr) -> pl.Expr:
+    """Null out kilometer times outside the physically plausible range for trotters."""
+    seconds = expr.cast(pl.Float64)
+    return (
+        pl.when((seconds > _MIN_KM_TIME_SECONDS) & (seconds < _MAX_KM_TIME_SECONDS))
+        .then(seconds)
+        .otherwise(None)
+    )
+
+
+def _two_year_sum(entity: str, field: str) -> pl.Expr:
+    """Sum the current and previous calendar year; null when neither is reported."""
+    current = pl.col(f"{entity}_year_{field}")
+    previous = pl.col(f"{entity}_prev_year_{field}")
+    return (
+        pl.when(current.is_null() & previous.is_null())
+        .then(None)
+        .otherwise(current.fill_null(0) + previous.fill_null(0))
+    )
+
+
+def _top3(wins: pl.Expr, seconds: pl.Expr, thirds: pl.Expr) -> pl.Expr:
+    return wins.fill_null(0) + seconds.fill_null(0) + thirds.fill_null(0)
+
+
+def _person_features(entity: str, cfg: FeatureConfig) -> list[pl.Expr]:
+    starts = _two_year_sum(entity, "starts")
+    wins = _two_year_sum(entity, "wins")
+    top3 = _top3(wins, _two_year_sum(entity, "seconds"), _two_year_sum(entity, "thirds"))
+    return [
+        starts.cast(pl.Float64).log1p().alias(f"feat_{entity}_stat_starts_log"),
+        _smoothed_rate_expr(wins, starts, cfg.default_win_prior, cfg.person_prior_strength).alias(
+            f"feat_{entity}_stat_win_rate"
+        ),
+        _smoothed_rate_expr(top3, starts, cfg.default_top3_prior, cfg.person_prior_strength).alias(
+            f"feat_{entity}_stat_top3_rate"
+        ),
+    ]
+
+
+def _is_false(name: str) -> pl.Expr:
+    return pl.col(name).not_().fill_null(False).cast(pl.Float64)
+
+
+def _add_prerace_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.DataFrame:
+    """Add crowd, race-context, race-card, and ATG statistics features."""
     is_active = ~pl.col("scratched").fill_null(False)
 
-    # Normalized implied win probability from win_odds (falling back to final_odds for
-    # non-pool /races/{id} rows stored before schema fallback, then uniform over active starters).
+    win_odds = pl.col("win_odds").cast(pl.Float64)
+    final_odds = pl.col("final_odds").cast(pl.Float64)
+    # Non-pool /races/{id} rows stored before the schema fallback only carry final_odds.
     effective_odds = (
-        pl.when(pl.col("win_odds").is_finite() & (pl.col("win_odds") > 0.0))
-        .then(pl.col("win_odds").cast(pl.Float64))
-        .when(pl.col("final_odds").is_finite() & (pl.col("final_odds") > 0.0))
-        .then(pl.col("final_odds").cast(pl.Float64))
+        pl.when(_positive(win_odds))
+        .then(win_odds)
+        .when(_positive(final_odds))
+        .then(final_odds)
         .otherwise(None)
-        if "final_odds" in starts.columns
-        else pl.col("win_odds").cast(pl.Float64)
     )
-    raw_implied = (
-        pl.when(is_active & effective_odds.is_finite() & (effective_odds > 0.0))
-        .then(1.0 / effective_odds)
-        .otherwise(0.0)
-    )
-    raw_bet_dist = (
-        pl.when(
-            is_active
-            & pl.col("bet_distribution_pct").is_finite()
-            & (pl.col("bet_distribution_pct") > 0.0)
+    bet_dist = pl.col("bet_distribution_pct").cast(pl.Float64)
+
+    is_auto = (pl.col("start_method") == "auto").fill_null(False)
+    is_short = pl.col("feat_race_distance") < cfg.short_distance_below_m
+    is_long = pl.col("feat_race_distance") >= cfg.long_distance_from_m
+
+    def record_for(method: str) -> pl.Expr:
+        return (
+            pl.when(is_short)
+            .then(pl.col(f"horse_record_{method}_short_seconds"))
+            .when(is_long)
+            .then(pl.col(f"horse_record_{method}_long_seconds"))
+            .otherwise(pl.col(f"horse_record_{method}_medium_seconds"))
         )
-        .then(pl.col("bet_distribution_pct").cast(pl.Float64))
-        .otherwise(0.0)
-    )
 
-    first_prize_expr = (
-        pl.col("first_prize_sek").cast(pl.Float64).fill_null(0.0).clip(lower_bound=0.0).log1p()
-        if "first_prize_sek" in starts.columns
-        else pl.lit(0.0, dtype=pl.Float64())
-    )
-    auto_start_expr = (
-        (pl.col("start_method") == "auto").fill_null(False).cast(pl.Float64)
-        if "start_method" in starts.columns
-        else pl.lit(0.0, dtype=pl.Float64())
-    )
+    life_starts = pl.col("horse_life_starts")
+    recent_starts = _two_year_sum("horse", "starts")
+    recent_wins = _two_year_sum("horse", "wins")
+    last5_odds = pl.col("horse_last5_avg_odds")
+    log_money = pl.col("feat_log_horse_money")
+    record = _plausible_km_time(pl.col("horse_record_seconds"))
 
-    def _opt_col(name: str, default: float = 0.0) -> pl.Expr:
-        if name in starts.columns:
-            return pl.col(name).cast(pl.Float64).fill_null(default)
-        return pl.lit(default, dtype=pl.Float64())
-
-    def _opt_bool_eq(name: str, expected: bool) -> pl.Expr:
-        if name in starts.columns:
-            return (pl.col(name) == expected).fill_null(False).cast(pl.Float64)
-        return pl.lit(0.0, dtype=pl.Float64())
-
-    shoe_changed_expr = (
-        (
-            pl.col("front_shoe_changed").fill_null(False)
-            if "front_shoe_changed" in starts.columns
-            else pl.lit(False)
-        )
-        | (
-            pl.col("back_shoe_changed").fill_null(False)
-            if "back_shoe_changed" in starts.columns
-            else pl.lit(False)
-        )
-    ).cast(pl.Float64)
-    american_sulky_expr = (
-        (pl.col("sulky_type_code") == "AM").fill_null(False).cast(pl.Float64)
-        if "sulky_type_code" in starts.columns
-        else pl.lit(0.0, dtype=pl.Float64())
-    )
-
-    horse_money_log = (
-        pl.col("horse_money_sek").cast(pl.Float64).fill_null(0.0).clip(lower_bound=0.0).log1p()
-        if "horse_money_sek" in starts.columns
-        else pl.lit(0.0, dtype=pl.Float64())
-    )
-    horse_record_expr = (
-        pl.col("horse_record_seconds").cast(pl.Float64)
-        if "horse_record_seconds" in starts.columns
-        else pl.lit(None, dtype=pl.Float64())
-    )
-    distance_expr = (
-        pl.col("distance").cast(pl.Float64)
-        if "distance" in starts.columns
-        else pl.lit(2140.0, dtype=pl.Float64())
-    )
-
-    enriched = (
+    return (
         starts.with_columns(
             is_active.alias("_active"),
-            raw_implied.alias("_raw_imp"),
-            raw_bet_dist.alias("_raw_dist"),
-            horse_money_log.alias("feat_log_horse_money"),
-            horse_record_expr.alias("_rec_sec"),
-            distance_expr.alias("_dist_m"),
+            pl.when(is_active & effective_odds.is_not_null())
+            .then(1.0 / effective_odds)
+            .otherwise(None)
+            .alias("_raw_imp"),
+            pl.when(is_active & _positive(bet_dist))
+            .then(bet_dist)
+            .otherwise(None)
+            .alias("_raw_dist"),
+            pl.col("horse_money_sek")
+            .cast(pl.Float64)
+            .clip(lower_bound=0.0)
+            .log1p()
+            .alias("feat_log_horse_money"),
+            pl.col("distance").cast(pl.Float64).min().over("race_id").alias("feat_race_distance"),
         )
         .with_columns(
-            pl.col("_active").cast(pl.Float64).sum().over("race_id").alias("feat_field_size"),
+            is_active.cast(pl.Float64).sum().over("race_id").alias("feat_field_size"),
             pl.col("_raw_imp").sum().over("race_id").alias("_imp_sum"),
-            pl.col("_raw_dist").sum().over("race_id").alias("_dist_sum"),
-            pl.col("_dist_m").min().over("race_id").alias("_min_dist"),
-            pl.col("feat_log_horse_money").mean().over("race_id").alias("_money_mean"),
-            pl.col("feat_log_horse_money").std().over("race_id").alias("_money_std"),
-            pl.col("_rec_sec").median().over("race_id").alias("_rec_median"),
+            pl.col("_raw_dist").sum().over("race_id").alias("_dist_race_sum"),
         )
         .with_columns(
-            pl.when(pl.col("_imp_sum") > 0.0)
-            .then(pl.col("_raw_imp") / pl.col("_imp_sum"))
+            (pl.col("_dist_race_sum") > 0.0).fill_null(False).alias("_has_dist"),
+            # Horses rounded down to 0 % still carry a small real chance.
+            pl.when(pl.col("_active") & (pl.col("_dist_race_sum") > 0.0))
+            .then(pl.col("_raw_dist").fill_null(0.0).clip(lower_bound=cfg.min_bet_distribution_pct))
+            .otherwise(None)
+            .alias("_floored_dist"),
+            pl.when(~pl.col("_active"))
+            .then(None)
+            .when(pl.col("_imp_sum") > 0.0)
+            .then(pl.col("_raw_imp").fill_null(0.0) / pl.col("_imp_sum"))
             .when(pl.col("feat_field_size") > 0.0)
             .then(1.0 / pl.col("feat_field_size"))
-            .otherwise(0.0)
-            .alias("_implied_prob")
+            .otherwise(None)
+            .alias("_implied_prob"),
         )
         .with_columns(
             pl.col("_implied_prob").clip(lower_bound=1e-6).log().alias("feat_log_implied_prob"),
-            pl.when(pl.col("_dist_sum") > 0.0)
-            .then(pl.col("_raw_dist") / pl.col("_dist_sum"))
-            .otherwise(pl.col("_implied_prob"))
-            .alias("feat_bet_dist_prob"),
-            _opt_col("post_position", default=0.0).alias("feat_post_position"),
-            (pl.col("_dist_m") - pl.col("_min_dist"))
+            (pl.col("_floored_dist") / pl.col("_floored_dist").sum().over("race_id"))
+            .log()
+            .alias("feat_log_bet_dist_prob"),
+        )
+        .with_columns(
+            (
+                pl.col("feat_log_implied_prob")
+                - pl.col("feat_log_implied_prob").max().over("race_id")
+            ).alias("feat_log_implied_fav_ratio"),
+            (pl.col("feat_log_bet_dist_prob") - pl.col("feat_log_implied_prob")).alias(
+                "feat_bet_dist_vs_odds"
+            ),
+            pl.when(pl.col("_has_dist"))
+            .then(None)
+            .otherwise(pl.col("feat_log_implied_prob"))
+            .alias("feat_log_odds_prob_no_pool"),
+            pl.coalesce("feat_log_bet_dist_prob", "feat_log_implied_prob").alias("_log_crowd"),
+            pl.col("_has_dist").cast(pl.Float64).alias("feat_has_bet_dist"),
+            pl.col("is_spartrappa").fill_null(False).cast(pl.Float64).alias("feat_is_spartrappa"),
+            is_auto.cast(pl.Float64).alias("feat_is_auto_start"),
+            pl.col("first_prize_sek")
+            .cast(pl.Float64)
+            .clip(lower_bound=0.0)
+            .log1p()
+            .alias("feat_log_first_prize"),
+            pl.col("post_position").cast(pl.Float64).alias("feat_post_position"),
+            (pl.col("distance").cast(pl.Float64) - pl.col("feat_race_distance"))
             .fill_null(0.0)
             .alias("feat_distance_handicap"),
-            first_prize_expr.alias("feat_log_first_prize"),
-            auto_start_expr.alias("feat_is_auto_start"),
-            _opt_col("horse_age", default=5.0).alias("feat_horse_age"),
-            pl.when(pl.col("_money_std").is_finite() & (pl.col("_money_std") > 1e-9))
-            .then((pl.col("feat_log_horse_money") - pl.col("_money_mean")) / pl.col("_money_std"))
-            .otherwise(0.0)
-            .alias("feat_horse_money_zscore"),
-            (pl.col("_rec_sec") - pl.col("_rec_median"))
+            pl.when(pl.col("horse_age") > 0)
+            .then(pl.col("horse_age").cast(pl.Float64))
+            .otherwise(None)
+            .alias("feat_horse_age"),
+            (pl.col("horse_sex") == "mare").cast(pl.Float64).alias("feat_is_mare"),
+            (
+                (log_money - log_money.mean().over("race_id")) / log_money.std().over("race_id")
+            ).alias("_money_z"),
+            record.alias("feat_horse_record"),
+            (record - record.median().over("race_id"))
             .fill_null(0.0)
             .alias("feat_horse_record_diff"),
-            _opt_bool_eq("front_shoe", False).alias("feat_barefoot_front"),
-            _opt_bool_eq("back_shoe", False).alias("feat_barefoot_back"),
-            shoe_changed_expr.alias("feat_shoe_changed"),
-            american_sulky_expr.alias("feat_american_sulky"),
-            _opt_bool_eq("sulky_type_changed", True).alias("feat_sulky_changed"),
+            pl.when(is_auto)
+            .then(record_for("auto"))
+            .otherwise(record_for("volte"))
+            .alias("feat_cond_record"),
+            _is_false("front_shoe").alias("feat_barefoot_front"),
+            _is_false("back_shoe").alias("feat_barefoot_back"),
+            (
+                pl.col("front_shoe_changed").fill_null(False)
+                | pl.col("back_shoe_changed").fill_null(False)
+            )
+            .cast(pl.Float64)
+            .alias("feat_shoe_changed"),
+            (pl.col("sulky_type_code") == "AM")
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("feat_american_sulky"),
+            pl.col("sulky_type_changed")
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("feat_sulky_changed"),
+            (pl.col("horse_home_track_id") == pl.col("track_id"))
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("feat_horse_home_track"),
+            (pl.col("driver_home_track_id") == pl.col("track_id"))
+            .fill_null(False)
+            .cast(pl.Float64)
+            .alias("feat_driver_home_track"),
+            life_starts.cast(pl.Float64).log1p().alias("feat_life_starts_log"),
+            _smoothed_rate_expr(
+                pl.col("horse_life_wins"), life_starts, cfg.default_win_prior, cfg.prior_strength
+            ).alias("feat_life_win_rate"),
+            _smoothed_rate_expr(
+                _top3(
+                    pl.col("horse_life_wins"),
+                    pl.col("horse_life_seconds"),
+                    pl.col("horse_life_thirds"),
+                ),
+                life_starts,
+                cfg.default_top3_prior,
+                cfg.prior_strength,
+            ).alias("feat_life_top3_rate"),
+            _log_earnings_per_start(pl.col("horse_life_earnings_sek"), life_starts).alias(
+                "feat_log_earnings_per_start"
+            ),
+            recent_starts.cast(pl.Float64).log1p().alias("feat_recent_starts_log"),
+            _smoothed_rate_expr(
+                recent_wins, recent_starts, cfg.default_win_prior, cfg.prior_strength
+            ).alias("feat_recent_win_rate"),
+            _smoothed_rate_expr(
+                _top3(
+                    recent_wins,
+                    _two_year_sum("horse", "seconds"),
+                    _two_year_sum("horse", "thirds"),
+                ),
+                recent_starts,
+                cfg.default_top3_prior,
+                cfg.prior_strength,
+            ).alias("feat_recent_top3_rate"),
+            _log_earnings_per_start(_two_year_sum("horse", "earnings_sek"), recent_starts).alias(
+                "feat_recent_log_earnings_per_start"
+            ),
+            pl.col("horse_start_points")
+            .cast(pl.Float64)
+            .clip(lower_bound=0.0)
+            .log1p()
+            .alias("feat_log_start_points"),
+            pl.when(_positive(last5_odds))
+            .then(last5_odds.log())
+            .otherwise(None)
+            .alias("feat_log_last5_avg_odds"),
+            *_person_features("driver", cfg),
+            _log_earnings_per_start(
+                _two_year_sum("driver", "earnings_sek"), _two_year_sum("driver", "starts")
+            ).alias("feat_driver_stat_log_earnings_per_start"),
+            *_person_features("trainer", cfg),
+        )
+        .with_columns(
+            (pl.col("_log_crowd") - pl.col("_log_crowd").max().over("race_id")).alias(
+                "feat_log_crowd_fav_ratio"
+            ),
+            pl.when(pl.col("_money_z").is_finite())
+            .then(pl.col("_money_z"))
+            .otherwise(0.0)
+            .alias("feat_horse_money_zscore"),
         )
         .drop(
             [
-                "_active",
                 "_raw_imp",
                 "_raw_dist",
-                "_rec_sec",
-                "_dist_m",
                 "_imp_sum",
-                "_dist_sum",
-                "_min_dist",
-                "_money_mean",
-                "_money_std",
-                "_rec_median",
-                "_implied_prob",
+                "_dist_race_sum",
+                "_has_dist",
+                "_floored_dist",
+                "_log_crowd",
+                "_money_z",
             ]
         )
     )
-    return enriched
+
+
+@dataclass(frozen=True, slots=True)
+class _HorseStart:
+    race_date: date
+    is_winner: int
+    is_top3: int
+    galloped: int
+    km_time: float | None
+    conv_km_2140: float | None
+    rel_km_time: float | None
+    finish_pct: float
+    log_implied: float | None
+    market_resid: float
+    driver_key: object
+    trainer_key: object
+    barefoot_all: bool | None
+
+
+class _RollingTally:
+    """Windowed starts, wins, top-3 finishes, and market residual for one entity."""
+
+    __slots__ = ("entries", "resid", "top3", "wins")
+
+    def __init__(self) -> None:
+        self.entries: deque[tuple[date, int, int, float]] = deque()
+        self.wins = 0
+        self.top3 = 0
+        self.resid = 0.0
+
+    def add(self, race_date: date, is_winner: int, is_top3: int, resid: float) -> None:
+        self.entries.append((race_date, is_winner, is_top3, resid))
+        self.wins += is_winner
+        self.top3 += is_top3
+        self.resid += resid
+
+    def prune(self, current_day: date, lookback_days: int | None) -> None:
+        if lookback_days is None:
+            return
+        entries = self.entries
+        while entries and (current_day - entries[0][0]).days > lookback_days:
+            _, is_winner, is_top3, resid = entries.popleft()
+            self.wins -= is_winner
+            self.top3 -= is_top3
+            self.resid -= resid
+
+
+def _entity_keys(ids: list[object], names: list[object]) -> list[object]:
+    """Resolve a stable key per row, falling back to the name when the ID is missing.
+
+    Foreign races often omit IDs; a name seen elsewhere with an ID maps to that ID so
+    one entity keeps a single history.
+    """
+    normalized = [str(name).strip().casefold() if name is not None else None for name in names]
+    id_by_name: dict[str, object] = {}
+    for entity_id, name in zip(ids, normalized, strict=True):
+        if entity_id is not None and name:
+            id_by_name.setdefault(name, entity_id)
+
+    keys: list[object] = []
+    for entity_id, name in zip(ids, normalized, strict=True):
+        if entity_id is not None:
+            keys.append(entity_id)
+        elif name:
+            keys.append(id_by_name.get(name, name))
+        else:
+            keys.append(None)
+    return keys
 
 
 def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.DataFrame:
-    """Compute strictly past horse/driver/trainer form features day by day."""
-    indexed = starts.with_row_index("_orig_idx").sort(["race_date", "race_id", "start_number"])
+    """Compute strictly past horse/driver/trainer/post-position form day by day."""
+    indexed = (
+        starts.with_row_index("_orig_idx")
+        .with_columns(
+            _plausible_km_time(pl.col("km_time_seconds")).alias("_km"),
+            pl.col("_active").cast(pl.Int64).sum().over("race_id").alias("_n_active"),
+        )
+        .with_columns(
+            (
+                pl.col("_km") - pl.col("_km").filter(pl.col("_active")).median().over("race_id")
+            ).alias("_rel_km")
+        )
+        .sort(["race_date", "race_id", "start_number"])
+    )
     n = indexed.height
 
     race_dates = [date.fromisoformat(d) for d in indexed["race_date"].to_list()]
-    scratched_list = (
-        indexed["scratched"].fill_null(False).to_list()
-        if "scratched" in indexed.columns
-        else [False] * n
-    )
-    horse_ids = indexed["horse_id"].to_list() if "horse_id" in indexed.columns else [None] * n
-    driver_ids = indexed["driver_id"].to_list() if "driver_id" in indexed.columns else [None] * n
-    trainer_ids = indexed["trainer_id"].to_list() if "trainer_id" in indexed.columns else [None] * n
-    is_winners = indexed["is_winner"].to_list() if "is_winner" in indexed.columns else [None] * n
-    places = indexed["place"].to_list() if "place" in indexed.columns else [None] * n
-    gallopeds = indexed["galloped"].to_list() if "galloped" in indexed.columns else [None] * n
-    km_times = (
-        indexed["km_time_seconds"].to_list() if "km_time_seconds" in indexed.columns else [None] * n
-    )
+    active = indexed["_active"].to_list()
+    horse_keys = _entity_keys(indexed["horse_id"].to_list(), indexed["horse_name"].to_list())
+    driver_keys = _entity_keys(indexed["driver_id"].to_list(), indexed["driver_name"].to_list())
+    trainer_keys = _entity_keys(indexed["trainer_id"].to_list(), indexed["trainer_name"].to_list())
+    is_winners = indexed["is_winner"].to_list()
+    places = indexed["place"].to_list()
+    finish_orders = indexed["finish_order"].to_list()
+    gallopeds = indexed["galloped"].to_list()
+    km_times = indexed["_km"].to_list()
+    rel_km_times = indexed["_rel_km"].to_list()
+    n_actives = indexed["_n_active"].to_list()
+    implied = indexed["_implied_prob"].to_list()
+    is_auto = (indexed["start_method"] == "auto").fill_null(False).to_list()
+    posts = indexed["post_position"].to_list()
+    distances = indexed["distance"].cast(pl.Float64).fill_null(2140.0).to_list()
+    race_distances = indexed["feat_race_distance"].cast(pl.Float64).fill_null(2140.0).to_list()
+    handicaps = indexed["feat_distance_handicap"].cast(pl.Float64).fill_null(0.0).to_list()
+    front_shoes = indexed["front_shoe"].to_list()
+    back_shoes = indexed["back_shoe"].to_list()
 
+    record_specs: tuple[tuple[str, float, bool], ...] = (
+        ("horse_record_auto_short_seconds", 1640.0, True),
+        ("horse_record_auto_medium_seconds", 2140.0, True),
+        ("horse_record_auto_long_seconds", 2640.0, True),
+        ("horse_record_volte_short_seconds", 1640.0, False),
+        ("horse_record_volte_medium_seconds", 2140.0, False),
+        ("horse_record_volte_long_seconds", 2640.0, False),
+    )
+    record_lists = [indexed[col].to_list() for col, _, _ in record_specs]
+    fallback_records = indexed["horse_record_seconds"].to_list()
+
+    nan = float("nan")
     horse_prior_starts = np.zeros(n, dtype=np.float64)
     horse_win_rate = np.full(n, cfg.default_win_prior, dtype=np.float64)
     horse_top3_rate = np.full(n, cfg.default_top3_prior, dtype=np.float64)
     horse_gallop_rate = np.full(n, cfg.default_gallop_prior, dtype=np.float64)
-    horse_avg_km_time = np.full(n, 75.0, dtype=np.float64)
-    days_since_last = np.full(n, 60.0, dtype=np.float64)
-    driver_win_rate = np.full(n, cfg.default_win_prior, dtype=np.float64)
-    driver_top3_rate = np.full(n, cfg.default_top3_prior, dtype=np.float64)
-    trainer_win_rate = np.full(n, cfg.default_win_prior, dtype=np.float64)
-    trainer_top3_rate = np.full(n, cfg.default_top3_prior, dtype=np.float64)
+    horse_avg_km = np.full(n, nan, dtype=np.float64)
+    horse_avg_rel_km = np.full(n, nan, dtype=np.float64)
+    horse_avg_finish = np.full(n, nan, dtype=np.float64)
+    horse_avg_log_implied = np.full(n, nan, dtype=np.float64)
+    horse_resid = np.zeros(n, dtype=np.float64)
+    days_since_last = np.full(n, nan, dtype=np.float64)
+    driver_changed = np.zeros(n, dtype=np.float64)
+    conv_km_time = np.full(n, nan, dtype=np.float64)
+    conv_record_time = np.full(n, nan, dtype=np.float64)
+    handicap_penalty_sec = np.zeros(n, dtype=np.float64)
+    first_barefoot_all = np.zeros(n, dtype=np.float64)
+    trainer_changed = np.zeros(n, dtype=np.float64)
+    won_last_race = np.zeros(n, dtype=np.float64)
+    poor_last_race = np.zeros(n, dtype=np.float64)
 
-    horse_hist: dict[int, deque[_HistoryEntry]] = defaultdict(deque)
-    driver_hist: dict[int, deque[_HistoryEntry]] = defaultdict(deque)
-    trainer_hist: dict[int, deque[_HistoryEntry]] = defaultdict(deque)
+    for row_i in range(n):
+        h_sec = (handicaps[row_i] / 20.0) * handicap_penalty_per_20m(race_distances[row_i])
+        handicap_penalty_sec[row_i] = h_sec
+        rec_candidates: list[float] = []
+        for rec_list, (_, rec_dist, rec_is_auto) in zip(record_lists, record_specs, strict=True):
+            val = rec_list[row_i]
+            if val is not None and _MIN_KM_TIME_SECONDS < val < _MAX_KM_TIME_SECONDS:
+                method_adj = 0.0 if rec_is_auto else VOLTE_TO_AUTO_SECONDS
+                rec_candidates.append(val + distance_to_2140_offset(rec_dist) + method_adj)
+        if rec_candidates:
+            conv_record_time[row_i] = min(rec_candidates) + h_sec
+        else:
+            fb = fallback_records[row_i]
+            if fb is not None and _MIN_KM_TIME_SECONDS < fb < _MAX_KM_TIME_SECONDS:
+                conv_record_time[row_i] = fb + h_sec
+    person_out = {
+        entity: (
+            np.full(n, cfg.default_win_prior, dtype=np.float64),
+            np.full(n, cfg.default_top3_prior, dtype=np.float64),
+            np.zeros(n, dtype=np.float64),
+        )
+        for entity in ("driver", "trainer")
+    }
+    post_win_rate = np.full(n, cfg.default_win_prior, dtype=np.float64)
+    post_resid = np.zeros(n, dtype=np.float64)
+
+    horse_hist: dict[object, deque[_HorseStart]] = defaultdict(deque)
+    person_hist: dict[str, dict[object, _RollingTally]] = {
+        "driver": defaultdict(_RollingTally),
+        "trainer": defaultdict(_RollingTally),
+    }
+    person_keys = {"driver": driver_keys, "trainer": trainer_keys}
+    person_lookback = {
+        "driver": cfg.driver_lookback_days,
+        "trainer": cfg.trainer_lookback_days,
+    }
+    # Per (auto start, post position): [starts, wins, market residual], never windowed.
+    post_hist: dict[tuple[bool, int], list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
 
     idx = 0
     while idx < n:
@@ -307,130 +806,221 @@ def _add_historical_features(starts: pl.DataFrame, cfg: FeatureConfig) -> pl.Dat
 
         # Pass 1: compute features strictly from history prior to current_day.
         for row_i in range(idx, day_end):
-            hid = horse_ids[row_i]
-            if hid is not None:
-                hist = horse_hist.get(int(hid))
-                if hist:
-                    _prune_by_days(hist, current_day, cfg.horse_lookback_days)
-                    recent = (
-                        list(hist)[-cfg.horse_recent_races :]
-                        if cfg.horse_recent_races > 0
-                        else list(hist)
+            hkey = horse_keys[row_i]
+            hist = horse_hist.get(hkey) if hkey is not None else None
+            if hist:
+                lookback = cfg.horse_lookback_days
+                if lookback is not None:
+                    while hist and (current_day - hist[0].race_date).days > lookback:
+                        hist.popleft()
+                recent = (
+                    list(hist)[-cfg.horse_recent_races :]
+                    if cfg.horse_recent_races > 0
+                    else list(hist)
+                )
+                if recent:
+                    count = len(recent)
+                    horse_prior_starts[row_i] = float(count)
+                    horse_win_rate[row_i] = _smoothed_rate(
+                        sum(e.is_winner for e in recent),
+                        count,
+                        cfg.default_win_prior,
+                        cfg.prior_strength,
                     )
-                    if recent:
-                        count = len(recent)
-                        horse_prior_starts[row_i] = float(count)
-                        wins = sum(e.is_winner for e in recent)
-                        top3s = sum(e.is_top3 for e in recent)
-                        gallops = sum(e.galloped for e in recent)
-                        horse_win_rate[row_i] = _smoothed_rate(
-                            wins, count, cfg.default_win_prior, cfg.prior_strength
+                    horse_top3_rate[row_i] = _smoothed_rate(
+                        sum(e.is_top3 for e in recent),
+                        count,
+                        cfg.default_top3_prior,
+                        cfg.prior_strength,
+                    )
+                    horse_gallop_rate[row_i] = _smoothed_rate(
+                        sum(e.galloped for e in recent),
+                        count,
+                        cfg.default_gallop_prior,
+                        cfg.prior_strength,
+                    )
+                    horse_avg_km[row_i] = _mean_or_nan([e.km_time for e in recent])
+                    horse_avg_rel_km[row_i] = _mean_or_nan([e.rel_km_time for e in recent])
+                    horse_avg_finish[row_i] = sum(e.finish_pct for e in recent) / count
+                    horse_avg_log_implied[row_i] = _mean_or_nan([e.log_implied for e in recent])
+                    horse_resid[row_i] = sum(e.market_resid for e in recent) / (
+                        count + cfg.prior_strength
+                    )
+                    last = recent[-1]
+                    days_since_last[row_i] = float((current_day - last.race_date).days)
+                    dkey = driver_keys[row_i]
+                    if dkey is not None and last.driver_key is not None and dkey != last.driver_key:
+                        driver_changed[row_i] = 1.0
+                    tkey = trainer_keys[row_i]
+                    if (
+                        tkey is not None
+                        and last.trainer_key is not None
+                        and tkey != last.trainer_key
+                    ):
+                        trainer_changed[row_i] = 1.0
+                    if last.is_winner == 1:
+                        won_last_race[row_i] = 1.0
+                    if (
+                        count >= 2
+                        and last.finish_pct >= 0.75
+                        and (sum(e.finish_pct for e in recent[:-1]) / (count - 1)) <= 0.40
+                    ):
+                        poor_last_race[row_i] = 1.0
+                    bf_now = front_shoes[row_i] is False and back_shoes[row_i] is False
+                    prior_bf = [e.barefoot_all for e in hist if e.barefoot_all is not None]
+                    if bf_now and prior_bf and not any(prior_bf):
+                        first_barefoot_all[row_i] = 1.0
+                    valid_conv = [
+                        e.conv_km_2140
+                        for e in recent
+                        if e.conv_km_2140 is not None and e.conv_km_2140 == e.conv_km_2140
+                    ]
+                    if valid_conv:
+                        weights = [1.4**j for j in range(len(valid_conv))]
+                        wavg = sum(v * w for v, w in zip(valid_conv, weights, strict=True)) / sum(
+                            weights
                         )
-                        horse_top3_rate[row_i] = _smoothed_rate(
-                            top3s, count, cfg.default_top3_prior, cfg.prior_strength
-                        )
-                        horse_gallop_rate[row_i] = _smoothed_rate(
-                            gallops, count, cfg.default_gallop_prior, cfg.prior_strength
-                        )
-                        valid_times = [
-                            e.km_time_seconds
-                            for e in recent
-                            if e.km_time_seconds is not None and math.isfinite(e.km_time_seconds)
-                        ]
-                        if valid_times:
-                            horse_avg_km_time[row_i] = float(sum(valid_times) / len(valid_times))
-                        days_since_last[row_i] = float((current_day - recent[-1].race_date).days)
+                        conv_km_time[row_i] = wavg + handicap_penalty_sec[row_i]
 
-            did = driver_ids[row_i]
-            if did is not None:
-                d_hist = driver_hist.get(int(did))
-                if d_hist:
-                    _prune_by_days(d_hist, current_day, cfg.driver_lookback_days)
-                    if d_hist:
-                        count = len(d_hist)
-                        driver_win_rate[row_i] = _smoothed_rate(
-                            sum(e.is_winner for e in d_hist),
-                            count,
-                            cfg.default_win_prior,
-                            cfg.prior_strength,
-                        )
-                        driver_top3_rate[row_i] = _smoothed_rate(
-                            sum(e.is_top3 for e in d_hist),
-                            count,
-                            cfg.default_top3_prior,
-                            cfg.prior_strength,
-                        )
+            for entity in ("driver", "trainer"):
+                key = person_keys[entity][row_i]
+                tally = person_hist[entity].get(key) if key is not None else None
+                if tally is None:
+                    continue
+                tally.prune(current_day, person_lookback[entity])
+                count = len(tally.entries)
+                if count == 0:
+                    continue
+                win_out, top3_out, resid_out = person_out[entity]
+                win_out[row_i] = _smoothed_rate(
+                    tally.wins, count, cfg.default_win_prior, cfg.person_prior_strength
+                )
+                top3_out[row_i] = _smoothed_rate(
+                    tally.top3, count, cfg.default_top3_prior, cfg.person_prior_strength
+                )
+                resid_out[row_i] = tally.resid / (count + cfg.person_prior_strength)
 
-            tid = trainer_ids[row_i]
-            if tid is not None:
-                t_hist = trainer_hist.get(int(tid))
-                if t_hist:
-                    _prune_by_days(t_hist, current_day, cfg.trainer_lookback_days)
-                    if t_hist:
-                        count = len(t_hist)
-                        trainer_win_rate[row_i] = _smoothed_rate(
-                            sum(e.is_winner for e in t_hist),
-                            count,
-                            cfg.default_win_prior,
-                            cfg.prior_strength,
-                        )
-                        trainer_top3_rate[row_i] = _smoothed_rate(
-                            sum(e.is_top3 for e in t_hist),
-                            count,
-                            cfg.default_top3_prior,
-                            cfg.prior_strength,
-                        )
+            post = posts[row_i]
+            if post is not None:
+                stats = post_hist.get((bool(is_auto[row_i]), int(post)))
+                if stats is not None:
+                    post_win_rate[row_i] = _smoothed_rate(
+                        stats[1], stats[0], cfg.default_win_prior, cfg.post_prior_strength
+                    )
+                    post_resid[row_i] = stats[2] / (stats[0] + cfg.post_prior_strength)
 
         # Pass 2: record completed non-scratched results from current_day for future days only.
         for row_i in range(idx, day_end):
-            if scratched_list[row_i] or is_winners[row_i] is None:
+            if not active[row_i] or is_winners[row_i] is None:
                 continue
+            won = 1 if bool(is_winners[row_i]) else 0
             place_val = places[row_i]
-            km_val = km_times[row_i]
-            entry = _HistoryEntry(
-                race_date=current_day,
-                is_winner=1 if bool(is_winners[row_i]) else 0,
-                is_top3=1 if (place_val is not None and 1 <= int(place_val) <= 3) else 0,
-                galloped=1 if bool(gallopeds[row_i]) else 0,
-                km_time_seconds=float(km_val) if km_val is not None else None,
-            )
-            hid = horse_ids[row_i]
-            if hid is not None:
-                horse_hist[int(hid)].append(entry)
-            did = driver_ids[row_i]
-            if did is not None:
-                driver_hist[int(did)].append(entry)
-            tid = trainer_ids[row_i]
-            if tid is not None:
-                trainer_hist[int(tid)].append(entry)
+            top3 = 1 if (place_val is not None and 1 <= int(place_val) <= 3) else 0
+            prob = implied[row_i]
+            resid = float(won - prob) if prob is not None else 0.0
+
+            hkey = horse_keys[row_i]
+            if hkey is not None:
+                finish = finish_orders[row_i]
+                field = n_actives[row_i] or 1
+                finish_pct = (
+                    min(1.0, (int(finish) - 1) / max(field - 1, 1))
+                    if finish is not None and 1 <= int(finish) <= _MAX_VALID_FINISH_ORDER
+                    else 1.0
+                )
+                km_val = km_times[row_i]
+                conv_2140 = (
+                    km_val
+                    + distance_to_2140_offset(distances[row_i])
+                    + (0.0 if is_auto[row_i] else VOLTE_TO_AUTO_SECONDS)
+                    if km_val is not None
+                    else None
+                )
+                bf_reported = front_shoes[row_i] is not None and back_shoes[row_i] is not None
+                horse_hist[hkey].append(
+                    _HorseStart(
+                        race_date=current_day,
+                        is_winner=won,
+                        is_top3=top3,
+                        galloped=1 if bool(gallopeds[row_i]) else 0,
+                        km_time=km_val,
+                        conv_km_2140=conv_2140,
+                        rel_km_time=rel_km_times[row_i],
+                        finish_pct=finish_pct,
+                        log_implied=float(np.log(max(prob, 1e-6))) if prob is not None else None,
+                        market_resid=resid,
+                        driver_key=driver_keys[row_i],
+                        trainer_key=trainer_keys[row_i],
+                        barefoot_all=(
+                            (front_shoes[row_i] is False and back_shoes[row_i] is False)
+                            if bf_reported
+                            else None
+                        ),
+                    )
+                )
+            for entity in ("driver", "trainer"):
+                key = person_keys[entity][row_i]
+                if key is not None:
+                    person_hist[entity][key].add(current_day, won, top3, resid)
+            post = posts[row_i]
+            if post is not None:
+                stats = post_hist[(bool(is_auto[row_i]), int(post))]
+                stats[0] += 1.0
+                stats[1] += won
+                stats[2] += resid
 
         idx = day_end
+
+    def nullable(name: str, values: np.ndarray) -> pl.Series:
+        return pl.Series(name, values).fill_nan(None)
 
     with_hist = indexed.with_columns(
         pl.Series("feat_horse_prior_starts", horse_prior_starts),
         pl.Series("feat_horse_win_rate", horse_win_rate),
         pl.Series("feat_horse_top3_rate", horse_top3_rate),
         pl.Series("feat_horse_gallop_rate", horse_gallop_rate),
-        pl.Series("feat_horse_avg_km_time", horse_avg_km_time),
-        pl.Series("feat_days_since_last_race", days_since_last),
-        pl.Series("feat_driver_win_rate", driver_win_rate),
-        pl.Series("feat_driver_top3_rate", driver_top3_rate),
-        pl.Series("feat_trainer_win_rate", trainer_win_rate),
-        pl.Series("feat_trainer_top3_rate", trainer_top3_rate),
+        nullable("feat_horse_avg_km_time", horse_avg_km),
+        nullable("feat_horse_avg_rel_km_time", horse_avg_rel_km),
+        nullable("feat_horse_avg_finish_pct", horse_avg_finish),
+        nullable("feat_horse_avg_log_implied", horse_avg_log_implied),
+        pl.Series("feat_horse_market_resid", horse_resid),
+        nullable("feat_days_since_last_race", days_since_last),
+        pl.Series("feat_driver_changed", driver_changed),
+        pl.Series("feat_driver_win_rate", person_out["driver"][0]),
+        pl.Series("feat_driver_top3_rate", person_out["driver"][1]),
+        pl.Series("feat_driver_market_resid", person_out["driver"][2]),
+        pl.Series("feat_trainer_win_rate", person_out["trainer"][0]),
+        pl.Series("feat_trainer_top3_rate", person_out["trainer"][1]),
+        pl.Series("feat_trainer_market_resid", person_out["trainer"][2]),
+        pl.Series("feat_post_win_rate", post_win_rate),
+        pl.Series("feat_post_market_resid", post_resid),
+        nullable("feat_conv_km_time", conv_km_time),
+        nullable("feat_conv_record_time", conv_record_time),
+        pl.Series("feat_handicap_penalty_sec", handicap_penalty_sec),
+        pl.Series("feat_first_barefoot_all", first_barefoot_all),
+        pl.Series("feat_trainer_changed", trainer_changed),
+        pl.Series("feat_won_last_race", won_last_race),
+        pl.Series("feat_poor_last_race", poor_last_race),
     )
-    return with_hist.sort("_orig_idx").drop("_orig_idx")
+    return with_hist.sort("_orig_idx").drop(["_orig_idx", "_km", "_rel_km", "_n_active"])
 
 
-def _prune_by_days(
-    history: deque[_HistoryEntry],
-    current_day: date,
-    lookback_days: int | None,
-) -> None:
-    if lookback_days is None:
-        return
-    while history and (current_day - history[0].race_date).days > lookback_days:
-        history.popleft()
+def _add_relative_features(df: pl.DataFrame) -> pl.DataFrame:
+    """Add each ``RELATIVE_BASES`` feature minus its race mean over active starters."""
+    return df.with_columns(
+        [
+            (pl.col(name) - pl.col(name).filter(pl.col("_active")).mean().over("race_id")).alias(
+                f"{name}_rel"
+            )
+            for name in RELATIVE_BASES
+        ]
+    )
 
 
-def _smoothed_rate(successes: int, total: int, prior: float, strength: float) -> float:
+def _mean_or_nan(values: list[float | None]) -> float:
+    valid = [v for v in values if v is not None and v == v]
+    return sum(valid) / len(valid) if valid else float("nan")
+
+
+def _smoothed_rate(successes: float, total: float, prior: float, strength: float) -> float:
     return (successes + strength * prior) / (total + strength)

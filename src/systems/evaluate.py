@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
 
 import polars as pl
 
+from src.systems.builder import DEFAULT_MAX_COUPONS, OptimizationStrategy, build_system
 from src.systems.config import GameTypeConfig
-from src.systems.optimizer import optimize_system_exact, optimize_system_greedy
-from src.systems.types import BettingSystem, legs_from_predictions
-
-OptimizationStrategy = Literal["exact", "greedy"]
+from src.systems.types import BettingSystem, MultiCouponSystem, legs_from_predictions
 
 
 @dataclass(frozen=True)
@@ -26,6 +23,7 @@ class GameSystemOutcome:
     stake_sek: float
     expected_hit_prob: float
     num_bankers: int
+    num_coupons: int = 1
 
 
 @dataclass(frozen=True)
@@ -46,20 +44,29 @@ class SystemBacktestMetrics:
     hit_rate_per_100_sek: float
     outcomes: tuple[GameSystemOutcome, ...]
     tier_hits: dict[int, int]
+    avg_coupons: float = 1.0
 
 
 def evaluate_system_on_game(
-    system: BettingSystem,
+    system: BettingSystem | MultiCouponSystem,
     winners_by_race_id: dict[str, set[int]],
 ) -> GameSystemOutcome:
-    """Check how many legs (and whether all legs) were hit by ``system``."""
-    legs_correct = 0
-    for leg in system.legs:
-        winners = winners_by_race_id.get(leg.race_id, set())
-        if any(num in winners for num in leg.start_numbers):
-            legs_correct += 1
+    """Check how many legs (and whether all legs) were hit by ``system``.
 
-    num_legs = len(system.legs)
+    For a multi-coupon system the best single coupon counts, since payouts are
+    decided per row.
+    """
+    coupons = system.coupons if isinstance(system, MultiCouponSystem) else (system,)
+    legs_correct = max(
+        sum(
+            1
+            for leg in coupon.legs
+            if any(num in winners_by_race_id.get(leg.race_id, set()) for num in leg.start_numbers)
+        )
+        for coupon in coupons
+    )
+
+    num_legs = len(coupons[0].legs)
     return GameSystemOutcome(
         game_id=system.game_id or "",
         num_legs=num_legs,
@@ -69,6 +76,7 @@ def evaluate_system_on_game(
         stake_sek=system.stake_sek,
         expected_hit_prob=system.expected_hit_prob,
         num_bankers=system.num_bankers,
+        num_coupons=len(coupons),
     )
 
 
@@ -80,6 +88,7 @@ def backtest_system_builder(
     strategy: OptimizationStrategy = "exact",
     min_per_leg: int = 1,
     max_per_leg: int | None = None,
+    max_coupons: int = DEFAULT_MAX_COUPONS,
 ) -> SystemBacktestMetrics:
     """Construct and evaluate betting systems across all complete historical games.
 
@@ -106,26 +115,16 @@ def backtest_system_builder(
         if any(not winners_by_race.get(leg.race_id) for leg in legs):
             continue
 
-        if strategy == "exact":
-            system = optimize_system_exact(
-                legs,
-                game_config,
-                max_stake_sek=max_stake_sek,
-                min_per_leg=min_per_leg,
-                max_per_leg=max_per_leg,
-                game_id=str(game_id),
-            )
-        elif strategy == "greedy":
-            system = optimize_system_greedy(
-                legs,
-                game_config,
-                max_stake_sek=max_stake_sek,
-                min_per_leg=min_per_leg,
-                max_per_leg=max_per_leg,
-                game_id=str(game_id),
-            )
-        else:
-            raise ValueError(f"Unsupported strategy: {strategy}")
+        system = build_system(
+            legs,
+            game_config,
+            max_stake_sek=max_stake_sek,
+            strategy=strategy,
+            max_coupons=max_coupons,
+            min_per_leg=min_per_leg,
+            max_per_leg=max_per_leg,
+            game_id=str(game_id),
+        )
 
         outcomes.append(evaluate_system_on_game(system, winners_by_race))
 
@@ -173,6 +172,7 @@ def backtest_system_builder(
         hit_rate_per_100_sek=(hit_rate / avg_stake) * 100.0 if avg_stake > 0 else float("nan"),
         outcomes=tuple(outcomes),
         tier_hits=tier_hits,
+        avg_coupons=sum(o.num_coupons for o in outcomes) / num_games,
     )
 
 

@@ -9,39 +9,54 @@ import lightgbm as lgb
 import numpy as np
 import polars as pl
 
-from src.features.pipeline import FEATURE_COLUMNS
-from src.models.base import normalize_race_probabilities
-from src.models.conditional_logit import fit_softmax_temperature
+from src.features.pipeline import MarketInfo, feature_columns
+from src.models.conditional_logit import ConditionalLogitModel
+from src.models.race_softmax import (
+    RaceSegments,
+    chronological_holdout,
+    completed_training_starts,
+    fit_softmax_temperature,
+    probabilities_from_logits,
+    raw_matrix,
+    uniform_probabilities,
+)
 
 _MIN_VAL_RACES = 25
+_MIN_HESSIAN = 1e-6
+_VAL_METRIC = "race_log_loss"
 
 
 class LightGBMRankingModel:
-    """Gradient-boosted decision tree model with race-level softmax normalization.
+    """Gradient-boosted trees correcting a conditional logit, trained on race log-loss.
 
-    Trains a deterministic LightGBM model on ``is_winner`` using pre-race and
-    leakage-free historical features, uses chronological internal early stopping and
-    temperature calibration when enough history is available, and maps raw log-odds
-    margins through a per-race softmax so probabilities sum to 1.0 across active starters.
+    A conditional logit supplies the starting utilities; LightGBM then boosts the
+    residual with a per-race softmax objective, so trees only have to learn what the
+    linear model misses (non-linearities and interactions). The number of boosting
+    rounds and the softmax temperature come from a chronological inner holdout; when
+    boosting does not improve the holdout, the model falls back to the logit alone.
     """
 
     def __init__(
         self,
         *,
         feature_cols: Sequence[str] | None = None,
+        market: MarketInfo = "bet_distribution",
         random_state: int = 42,
-        n_estimators: int = 120,
-        learning_rate: float = 0.05,
-        num_leaves: int = 15,
-        max_depth: int = 4,
-        min_child_samples: int = 20,
-        reg_lambda: float = 5.0,
-        early_stopping_rounds: int | None = 25,
+        n_estimators: int = 400,
+        learning_rate: float = 0.03,
+        num_leaves: int = 4,
+        max_depth: int = -1,
+        min_child_samples: int = 100,
+        reg_lambda: float = 10.0,
+        feature_fraction: float = 0.5,
+        early_stopping_rounds: int | None = 40,
         val_fraction: float = 0.2,
-        calibrate: bool = True,
+        calibrate: bool = False,
+        base_l2_reg: float = 0.005,
         name: str = "lightgbm",
     ) -> None:
         self._requested_features = tuple(feature_cols) if feature_cols is not None else None
+        self.market: MarketInfo = market
         self.random_state = random_state
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
@@ -49,152 +64,167 @@ class LightGBMRankingModel:
         self.max_depth = max_depth
         self.min_child_samples = min_child_samples
         self.reg_lambda = reg_lambda
+        self.feature_fraction = feature_fraction
         self.early_stopping_rounds = early_stopping_rounds
         self.val_fraction = val_fraction
         self.calibrate = calibrate
+        self.base_l2_reg = base_l2_reg
         self.name = name
         self.feature_cols_: tuple[str, ...] = ()
+        self._base: ConditionalLogitModel | None = None
         self._booster: lgb.Booster | None = None
         self.temperature_: float = 1.0
-        self.best_iteration_: int = n_estimators
+        self.best_iteration_: int = 0
 
     def fit(self, train_starts: pl.DataFrame) -> LightGBMRankingModel:
-        """Fit LightGBM on completed non-scratched training starts."""
+        """Fit the logit base and boosted residual on completed training races."""
         self.feature_cols_ = self._resolve_feature_cols(train_starts)
+        self._base = None
         self._booster = None
         self.temperature_ = 1.0
-        self.best_iteration_ = self.n_estimators
+        self.best_iteration_ = 0
         if not self.feature_cols_:
             return self
 
-        active = train_starts.filter(
-            ~pl.col("scratched").fill_null(False) & pl.col("is_winner").is_not_null()
-        )
-        if active.height < 4:
-            return self
-
-        y = active["is_winner"].to_numpy().astype(np.int32)
-        if int(np.sum(y)) == 0 or int(np.sum(y)) == y.size:
+        completed = completed_training_starts(train_starts)
+        if completed.height < 4:
             return self
 
         num_rounds = self.n_estimators
-        if (self.early_stopping_rounds is not None or self.calibrate) and self._can_split_val(
-            active
-        ):
-            num_rounds, self.temperature_ = self._tune_rounds_and_temperature(active)
+        split = chronological_holdout(completed, self.val_fraction, min_races=_MIN_VAL_RACES)
+        if split is not None:
+            num_rounds, self.temperature_ = self._tune_rounds_and_temperature(*split)
 
+        self._base = self._new_base().fit(completed)
         self.best_iteration_ = num_rounds
-        x_train = _extract_matrix(active, self.feature_cols_)
-        dataset = lgb.Dataset(x_train, label=y, feature_name=list(self.feature_cols_))
-        params = self._build_params(active.height)
-        self._booster = lgb.train(params, dataset, num_boost_round=num_rounds)
+        if num_rounds > 0:
+            self._booster = lgb.train(
+                self._build_params(completed.height),
+                self._dataset(completed, self._base),
+                num_boost_round=num_rounds,
+            )
         return self
 
-    def _can_split_val(self, active: pl.DataFrame) -> bool:
-        if "race_date" not in active.columns:
-            return False
-        return (
-            active["race_id"].n_unique() >= _MIN_VAL_RACES
-            and active["race_date"].drop_nulls().n_unique() >= 2
+    def predict_proba(self, starts: pl.DataFrame) -> pl.DataFrame:
+        """Predict per-race softmax-normalized win probabilities and ranks."""
+        if starts.height == 0 or self._base is None:
+            return uniform_probabilities(starts)
+        logits = self._logits(starts, self._base, self._booster, self.best_iteration_)
+        return probabilities_from_logits(starts, logits / max(self.temperature_, 1e-6))
+
+    def _new_base(self) -> ConditionalLogitModel:
+        # The combined utilities are calibrated once, after boosting.
+        return ConditionalLogitModel(market=self.market, l2_reg=self.base_l2_reg, calibrate=False)
+
+    def _dataset(
+        self,
+        completed: pl.DataFrame,
+        base: ConditionalLogitModel,
+        *,
+        reference: lgb.Dataset | None = None,
+    ) -> lgb.Dataset:
+        segments = RaceSegments.from_sorted_race_ids(completed["race_id"])
+        return lgb.Dataset(
+            raw_matrix(completed, self.feature_cols_),
+            label=segments.winner_targets(completed["is_winner"].to_numpy()),
+            group=np.diff(segments.starts, append=completed.height),
+            init_score=base.utilities(completed),
+            feature_name=list(self.feature_cols_),
+            reference=reference,
         )
 
-    def _tune_rounds_and_temperature(self, active: pl.DataFrame) -> tuple[int, float]:
-        dates = sorted(active["race_date"].drop_nulls().unique().to_list())
-        split_idx = max(1, min(len(dates) - 1, int(len(dates) * (1.0 - self.val_fraction))))
-        cutoff_date = dates[split_idx - 1]
-        inner_train = active.filter(pl.col("race_date") <= cutoff_date)
-        inner_val = active.filter(pl.col("race_date") > cutoff_date)
+    def _logits(
+        self,
+        starts: pl.DataFrame,
+        base: ConditionalLogitModel,
+        booster: lgb.Booster | None,
+        num_rounds: int,
+    ) -> np.ndarray:
+        logits = base.utilities(starts)
+        if booster is not None and num_rounds > 0:
+            logits = logits + np.asarray(
+                booster.predict(
+                    raw_matrix(starts, self.feature_cols_),
+                    raw_score=True,
+                    num_iteration=num_rounds,
+                ),
+                dtype=np.float64,
+            )
+        return logits
 
-        y_tr = inner_train["is_winner"].to_numpy().astype(np.int32)
-        y_va = inner_val["is_winner"].to_numpy().astype(np.int32)
-        if (
-            inner_train.height < 4
-            or inner_val.height < 2
-            or int(np.sum(y_tr)) == 0
-            or int(np.sum(y_va)) == 0
-        ):
-            return self.n_estimators, 1.0
+    def _tune_rounds_and_temperature(
+        self, inner_train: pl.DataFrame, inner_val: pl.DataFrame
+    ) -> tuple[int, float]:
+        base = self._new_base().fit(inner_train)
+        train_ds = self._dataset(inner_train, base)
+        val_ds = self._dataset(inner_val, base, reference=train_ds)
 
-        x_tr = _extract_matrix(inner_train, self.feature_cols_)
-        x_va = _extract_matrix(inner_val, self.feature_cols_)
-        tr_ds = lgb.Dataset(x_tr, label=y_tr, feature_name=list(self.feature_cols_))
-        va_ds = lgb.Dataset(
-            x_va, label=y_va, reference=tr_ds, feature_name=list(self.feature_cols_)
-        )
+        val_segments = RaceSegments.from_sorted_race_ids(inner_val["race_id"])
+        val_targets = val_segments.winner_targets(inner_val["is_winner"].to_numpy())
+        base_loss = val_segments.mean_log_loss(base.utilities(inner_val), val_targets)
 
-        callbacks = (
-            [lgb.early_stopping(self.early_stopping_rounds, verbose=False)]
-            if self.early_stopping_rounds is not None
-            else []
-        )
+        evals: dict[str, dict[str, list[float]]] = {}
+        callbacks: list[Any] = [lgb.record_evaluation(evals)]
+        if self.early_stopping_rounds is not None:
+            callbacks.append(lgb.early_stopping(self.early_stopping_rounds, verbose=False))
         booster = lgb.train(
             self._build_params(inner_train.height),
-            tr_ds,
+            train_ds,
             num_boost_round=self.n_estimators,
-            valid_sets=[va_ds],
+            valid_sets=[val_ds],
+            valid_names=["val"],
+            feval=_race_log_loss_metric,
             callbacks=callbacks,
         )
-        best_rounds = (
-            booster.best_iteration
-            if booster.best_iteration and booster.best_iteration > 0
-            else self.n_estimators
-        )
+        val_losses = evals.get("val", {}).get(_VAL_METRIC, [])
+        best_rounds = int(np.argmin(val_losses)) + 1 if val_losses else 0
+        if not val_losses or val_losses[best_rounds - 1] >= base_loss:
+            best_rounds = 0
 
         temperature = 1.0
         if self.calibrate:
-            val_logits = np.asarray(
-                booster.predict(x_va, raw_score=True, num_iteration=best_rounds),
-                dtype=np.float64,
+            temperature = fit_softmax_temperature(
+                val_segments, self._logits(inner_val, base, booster, best_rounds), val_targets
             )
-            temperature = fit_softmax_temperature(inner_val, val_logits)
-
-        return int(best_rounds), temperature
+        return best_rounds, temperature
 
     def _build_params(self, num_rows: int) -> dict[str, Any]:
         return {
-            "objective": "binary",
+            "objective": _race_softmax_objective,
+            "metric": "None",
             "learning_rate": self.learning_rate,
             "num_leaves": self.num_leaves,
             "max_depth": self.max_depth,
             "min_data_in_leaf": min(self.min_child_samples, max(1, num_rows // 4)),
             "lambda_l2": self.reg_lambda,
-            "feature_fraction": 0.8,
+            "feature_fraction": self.feature_fraction,
             "seed": self.random_state,
             "feature_fraction_seed": self.random_state,
-            "bagging_seed": self.random_state,
             "deterministic": True,
             "force_row_wise": True,
             "verbosity": -1,
         }
 
-    def predict_proba(self, starts: pl.DataFrame) -> pl.DataFrame:
-        """Predict per-race softmax-normalized win probabilities and ranks."""
-        if starts.height == 0 or self._booster is None or not self.feature_cols_:
-            scored = starts.with_columns(pl.lit(1.0, dtype=pl.Float64()).alias("_raw_score"))
-            return normalize_race_probabilities(scored, "_raw_score").drop("_raw_score")
-
-        x_eval = _extract_matrix(starts, self.feature_cols_)
-        raw_logits = np.asarray(
-            self._booster.predict(x_eval, raw_score=True),
-            dtype=np.float64,
-        )
-        scaled_logits = raw_logits / max(self.temperature_, 1e-6)
-
-        scored = (
-            starts.with_columns(pl.Series("_logit", scaled_logits))
-            .with_columns(pl.col("_logit").max().over("race_id").alias("_max_logit"))
-            .with_columns((pl.col("_logit") - pl.col("_max_logit")).exp().alias("_raw_score"))
-            .drop(["_logit", "_max_logit"])
-        )
-        return normalize_race_probabilities(scored, "_raw_score").drop("_raw_score")
-
     def _resolve_feature_cols(self, df: pl.DataFrame) -> tuple[str, ...]:
-        candidates = self._requested_features or FEATURE_COLUMNS
+        candidates = self._requested_features or feature_columns(self.market)
         return tuple(col for col in candidates if col in df.columns)
 
 
-def _extract_matrix(df: pl.DataFrame, feature_cols: Sequence[str]) -> np.ndarray:
-    cols = [
-        df[col].cast(pl.Float64).fill_nan(0.0).fill_null(0.0).to_numpy() for col in feature_cols
-    ]
-    return np.column_stack(cols).astype(np.float64)
+def _segments_of(dataset: lgb.Dataset) -> RaceSegments:
+    sizes = np.asarray(dataset.get_group(), dtype=np.int64)
+    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    return RaceSegments(codes=np.repeat(np.arange(sizes.size), sizes), starts=starts)
+
+
+def _race_softmax_objective(
+    scores: np.ndarray, dataset: lgb.Dataset
+) -> tuple[np.ndarray, np.ndarray]:
+    """Gradient and diagonal Hessian of per-race softmax cross-entropy."""
+    probs = _segments_of(dataset).softmax(scores)
+    targets = np.asarray(dataset.get_label(), dtype=np.float64)
+    return probs - targets, np.maximum(probs * (1.0 - probs), _MIN_HESSIAN)
+
+
+def _race_log_loss_metric(scores: np.ndarray, dataset: lgb.Dataset) -> tuple[str, float, bool]:
+    targets = np.asarray(dataset.get_label(), dtype=np.float64)
+    return _VAL_METRIC, _segments_of(dataset).mean_log_loss(scores, targets), False
