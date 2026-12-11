@@ -178,3 +178,17 @@ def test_prerace_equipment_and_distance_handicap_features() -> None:
     assert day1[0]["feat_shoe_changed"] == pytest.approx(1.0)
     assert day1[0]["feat_american_sulky"] == pytest.approx(1.0)
     assert day1[1]["feat_american_sulky"] == pytest.approx(0.0)
+
+
+def test_build_features_falls_back_to_final_odds_when_win_odds_null() -> None:
+    df = _sample_multi_day_starts().filter(pl.col("race_date") == "2025-10-01")
+    with_win = build_features(df)
+    with_final_only = build_features(
+        df.with_columns(
+            pl.col("win_odds").alias("final_odds"),
+            pl.lit(None, dtype=pl.Float64()).alias("win_odds"),
+        )
+    )
+    assert with_final_only["feat_log_implied_prob"].to_list() == pytest.approx(
+        with_win["feat_log_implied_prob"].to_list()
+    )

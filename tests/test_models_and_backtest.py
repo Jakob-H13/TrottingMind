@@ -256,3 +256,14 @@ def test_compare_models_ranks_market_odds_better_than_uniform() -> None:
     )
     assert "V85" in by_name["market_odds"].metrics_by_game_type
     assert by_name["market_odds"].metrics_by_game_type["V85"].num_races == 1
+
+
+def test_market_odds_baseline_falls_back_to_final_odds() -> None:
+    df = _make_starts_frame().filter(pl.col("race_id") == "2025-11-16_14_2")
+    expected = MarketOddsBaseline().fit(df).predict_proba(df)
+    final_only = df.with_columns(
+        pl.col("win_odds").alias("final_odds"),
+        pl.lit(None, dtype=pl.Float64()).alias("win_odds"),
+    )
+    actual = MarketOddsBaseline().fit(final_only).predict_proba(final_only)
+    assert actual["predicted_prob"].to_list() == pytest.approx(expected["predicted_prob"].to_list())
