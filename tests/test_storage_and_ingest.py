@@ -203,3 +203,36 @@ def test_store_load_aligns_legacy_parquet_without_leg_number(tmp_path: Path) -> 
     loaded = store.load_races()
     assert "leg_number" in loaded.columns
     assert loaded["leg_number"].to_list() == [None]
+
+
+def test_ingest_date_range_supports_progress_and_stop(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/services/racinginfo/v1/api/calendar/day/"):
+            return httpx.Response(
+                200, json={"date": request.url.path.rsplit("/", 1)[-1], "tracks": [], "games": {}}
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = AtgApiClient(
+        cache=RawJsonCache(tmp_path / "raw"),
+        http_client=http_client,
+        min_request_interval_seconds=0.0,
+    )
+    store = RaceDataStore(tmp_path / "processed")
+    progress_calls: list[tuple[int, int, date]] = []
+
+    def on_progress(day_idx: int, total_days: int, day: date, _r: int, _s: int) -> None:
+        progress_calls.append((day_idx, total_days, day))
+
+    summary = ingest_date_range(
+        date(2025, 11, 15),
+        date(2025, 11, 17),
+        client=client,
+        store=store,
+        on_progress=on_progress,
+        should_stop=lambda: len(progress_calls) >= 1,
+    )
+
+    assert summary.days_processed == 1
+    assert progress_calls == [(1, 3, date(2025, 11, 15))]

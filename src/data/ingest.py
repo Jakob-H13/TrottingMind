@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -105,6 +105,8 @@ def ingest_date_range(
     game_types: Sequence[str] | None = None,
     include_all_trot_races: bool = True,
     use_cache: bool = True,
+    on_progress: Callable[[int, int, date, int, int], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> IngestionSummary:
     """Ingest historical trotting races for ``[start_date, end_date]`` into ``store``.
 
@@ -115,14 +117,18 @@ def ingest_date_range(
     """
     target_game_types = tuple(game_types) if game_types is not None else DEFAULT_POOL_GAME_TYPES
     days = iter_dates(start_date, end_date)
+    total_days = len(days)
 
+    days_processed = 0
     games_fetched = 0
     races_ingested = 0
     starts_ingested = 0
     total_races_stored = store.load_races().height
     total_starts_stored = store.load_starts().height
 
-    for day in days:
+    for day_idx, day in enumerate(days, start=1):
+        if should_stop is not None and should_stop():
+            break
         calendar = client.get_calendar_day(day, use_cache=use_cache)
         trot_tracks = [track for track in calendar.tracks if track.sport == "trot"]
         trot_track_ids = {track.id for track in trot_tracks}
@@ -190,8 +196,12 @@ def ingest_date_range(
         else:
             logger.info("No trotting races found for %s", day.isoformat())
 
+        days_processed = day_idx
+        if on_progress is not None:
+            on_progress(day_idx, total_days, day, total_races_stored, total_starts_stored)
+
     return IngestionSummary(
-        days_processed=len(days),
+        days_processed=days_processed,
         games_fetched=games_fetched,
         races_ingested=races_ingested,
         starts_ingested=starts_ingested,
