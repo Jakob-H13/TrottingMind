@@ -5,7 +5,13 @@ from __future__ import annotations
 import polars as pl
 import pytest
 
-from src.features import FEATURE_COLUMNS, FeatureConfig, build_features, feature_columns
+from src.features import (
+    FEATURE_COLUMNS,
+    FeatureConfig,
+    RatingConfig,
+    build_features,
+    feature_columns,
+)
 from src.features.pipeline import ODDS_FEATURES
 
 
@@ -321,3 +327,250 @@ def test_domain_context_track_post_and_gallop_country_filtering() -> None:
     )
     # Track-post win rate updates strictly after prior days (post 2 lost on day 1).
     assert day3_h100["feat_track_post_win_rate"][0] < day1["feat_track_post_win_rate"][0]
+
+
+def test_elo_rating_is_zero_mean_without_inflation() -> None:
+    # Four horses finish in alternating orders across two days; mean Elo must stay ~0.
+    rows = []
+    for day, order in [("2025-10-01", [1, 2, 3, 4]), ("2025-10-10", [4, 3, 2, 1])]:
+        for idx, hid in enumerate(order, start=1):
+            rows.append(
+                {
+                    "race_id": f"{day}_14_1",
+                    "race_date": day,
+                    "start_number": idx,
+                    "post_position": idx,
+                    "distance": 2140,
+                    "scratched": False,
+                    "horse_id": hid,
+                    "driver_id": hid,
+                    "trainer_id": hid,
+                    "place": idx,
+                    "finish_order": idx,
+                    "km_time_seconds": 73.0 + idx * 0.2,
+                    "galloped": False,
+                    "is_winner": idx == 1,
+                }
+            )
+    # Add Day 3 to inspect post-Day-2 ratings.
+    for idx, hid in enumerate([1, 2, 3, 4], start=1):
+        rows.append(
+            {
+                "race_id": "2025-10-20_14_1",
+                "race_date": "2025-10-20",
+                "start_number": idx,
+                "post_position": idx,
+                "distance": 2140,
+                "scratched": False,
+                "horse_id": hid,
+                "driver_id": hid,
+                "trainer_id": hid,
+                "place": None,
+                "finish_order": None,
+                "km_time_seconds": None,
+                "galloped": None,
+                "is_winner": None,
+            }
+        )
+    feats = build_features(pl.DataFrame(rows))
+    day2_mean = feats.filter(pl.col("race_date") == "2025-10-10")["feat_horse_elo_rating"].mean()
+    day3_mean = feats.filter(pl.col("race_date") == "2025-10-20")["feat_horse_elo_rating"].mean()
+    assert day2_mean == pytest.approx(0.0, abs=1e-6)
+    assert day3_mean == pytest.approx(0.0, abs=1e-2)
+
+
+def test_coldblood_and_warmblood_use_separate_track_baselines() -> None:
+    rows = [
+        # Day 1: coldblood race at track 14 with slow km times (~89s)
+        {
+            "race_id": "2025-10-01_14_1",
+            "race_date": "2025-10-01",
+            "start_number": 1,
+            "post_position": 1,
+            "distance": 2140,
+            "scratched": False,
+            "horse_id": 1,
+            "place": 1,
+            "finish_order": 1,
+            "km_time_seconds": 89.0,
+            "galloped": False,
+            "is_winner": True,
+        },
+        {
+            "race_id": "2025-10-01_14_1",
+            "race_date": "2025-10-01",
+            "start_number": 2,
+            "post_position": 2,
+            "distance": 2140,
+            "scratched": False,
+            "horse_id": 2,
+            "place": 2,
+            "finish_order": 2,
+            "km_time_seconds": 90.0,
+            "galloped": False,
+            "is_winner": False,
+        },
+        # Day 2: warmblood race at the same track 14 (~74s)
+        {
+            "race_id": "2025-10-10_14_1",
+            "race_date": "2025-10-10",
+            "start_number": 1,
+            "post_position": 1,
+            "distance": 2140,
+            "scratched": False,
+            "horse_id": 10,
+            "place": 1,
+            "finish_order": 1,
+            "km_time_seconds": 74.0,
+            "galloped": False,
+            "is_winner": True,
+        },
+        {
+            "race_id": "2025-10-10_14_1",
+            "race_date": "2025-10-10",
+            "start_number": 2,
+            "post_position": 2,
+            "distance": 2140,
+            "scratched": False,
+            "horse_id": 11,
+            "place": 2,
+            "finish_order": 2,
+            "km_time_seconds": 75.0,
+            "galloped": False,
+            "is_winner": False,
+        },
+        # Day 3: horse 10 runs again — check its time rating was not shifted by the coldblood race.
+        {
+            "race_id": "2025-10-20_14_1",
+            "race_date": "2025-10-20",
+            "start_number": 1,
+            "post_position": 1,
+            "distance": 2140,
+            "scratched": False,
+            "horse_id": 10,
+            "place": None,
+            "finish_order": None,
+            "km_time_seconds": None,
+            "galloped": None,
+            "is_winner": None,
+        },
+    ]
+    races = pl.DataFrame(
+        [
+            {
+                "race_id": "2025-10-01_14_1",
+                "track_id": 14,
+                "track_condition": "light",
+                "race_name": "Kallblodslopp",
+                "start_method": "auto",
+            },
+            {
+                "race_id": "2025-10-10_14_1",
+                "track_id": 14,
+                "track_condition": "light",
+                "race_name": "Varmblodslopp",
+                "start_method": "auto",
+            },
+            {
+                "race_id": "2025-10-20_14_1",
+                "track_id": 14,
+                "track_condition": "light",
+                "race_name": "Varmblodslopp",
+                "start_method": "auto",
+            },
+        ]
+    )
+    with_coldblood = build_features(pl.DataFrame(rows), races)
+    without_coldblood = build_features(
+        pl.DataFrame(rows[2:]), races.filter(pl.col("race_id") != "2025-10-01_14_1")
+    )
+    r_with = with_coldblood.filter(pl.col("race_date") == "2025-10-20")["feat_horse_time_rating"][0]
+    r_without = without_coldblood.filter(pl.col("race_date") == "2025-10-20")[
+        "feat_horse_time_rating"
+    ][0]
+    assert r_with == pytest.approx(r_without)
+
+
+def test_conv_km_time_excludes_gallops_and_unreported_equipment_stays_null() -> None:
+    df = _sample_multi_day_starts().with_columns(
+        # Give Day 2 (where horse 100 galloped) a slow distorted km_time.
+        pl.when((pl.col("race_date") == "2025-10-20") & (pl.col("horse_id") == 100))
+        .then(85.0)
+        .otherwise(pl.col("km_time_seconds"))
+        .alias("km_time_seconds"),
+        pl.when(pl.col("race_date") == "2025-11-15")
+        .then(False)
+        .otherwise(True)
+        .alias("shoes_reported"),
+        pl.when(pl.col("race_date") == "2025-11-15")
+        .then(False)
+        .otherwise(True)
+        .alias("sulky_reported"),
+    )
+    feats = build_features(df)
+    day3 = feats.filter(pl.col("race_date") == "2025-11-15").to_dicts()[0]
+
+    # Day 2's 85.0s galloped run must be ignored; conv_km_time equals Day 1's 72.5s (volte -> -0.6).
+    assert day3["feat_conv_km_time"] == pytest.approx(72.5 - 0.6)
+    assert day3["feat_galloped_last_race"] == pytest.approx(1.0)
+    assert day3["feat_barefoot_front"] is None
+    assert day3["feat_barefoot_back"] is None
+    assert day3["feat_shoe_changed"] is None
+    assert day3["feat_american_sulky"] is None
+    assert day3["feat_sulky_changed"] is None
+
+
+def test_new_domain_features_and_configurable_rating_config() -> None:
+    base = _sample_multi_day_starts().with_columns(
+        pl.lit("A-tränare: träna, köra").alias("driver_license"),
+        pl.lit(14).alias("trainer_home_track_id"),
+        pl.when(pl.col("race_date") == "2025-10-20")
+        .then(True)
+        .otherwise(False)
+        .alias("disqualified"),
+        pl.lit("V75").alias("game_type"),
+    )
+    races = pl.DataFrame(
+        [
+            {
+                "race_id": "2025-10-01_14_1",
+                "track_id": 14,
+                "track_country": "SE",
+                "start_method": "volte",
+                "first_prize_sek": 50_000,
+                "max_money_sek": 400_000,
+            },
+            {
+                "race_id": "2025-10-20_14_1",
+                "track_id": 14,
+                "track_country": "SE",
+                "start_method": "volte",
+                "first_prize_sek": 100_000,
+                "max_money_sek": 400_000,
+            },
+            {
+                "race_id": "2025-11-15_14_1",
+                "track_id": 14,
+                "track_country": "SE",
+                "start_method": "volte",
+                "first_prize_sek": 200_000,
+                "max_money_sek": 400_000,
+            },
+        ]
+    )
+    feats = build_features(base, races)
+    day3 = feats.filter(pl.col("race_date") == "2025-11-15").to_dicts()[0]
+
+    assert day3["feat_is_major_pool"] == pytest.approx(1.0)
+    assert day3["feat_trainer_home_track"] == pytest.approx(1.0)
+    assert day3["feat_driver_is_pro"] == pytest.approx(1.0)
+    assert day3["feat_money_to_prop_limit"] == pytest.approx(300_000 / 400_000)
+    assert day3["feat_class_change_log_prize"] > 0.0
+    assert day3["feat_driver_horse_starts"] == pytest.approx(2.0)
+    assert day3["feat_horse_dq_rate"] > FeatureConfig().default_dq_prior
+
+    # Passing a custom RatingConfig must change the computed ratings.
+    custom = build_features(base, races, rating_config=RatingConfig(horse_elo_init_rd=2.5))
+    assert custom.filter(pl.col("race_date") == "2025-10-01")["feat_horse_elo_rd"][
+        0
+    ] == pytest.approx(2.5)
