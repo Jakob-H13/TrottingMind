@@ -97,7 +97,10 @@ def legs_from_predictions(predictions: pl.DataFrame) -> list[LegDistribution]:
     """Build ordered ``LegDistribution`` objects from a predictions DataFrame for one game.
 
     Expects columns ``race_id``, ``start_number``, ``predicted_prob``, and optionally
-    ``scratched`` and ``horse_name``. Races are ordered deterministically by ``race_id``.
+    ``leg_number``, ``scheduled_start_time``, ``race_number``, ``scratched``, and
+    ``horse_name``. Races are ordered by ``leg_number`` when available, falling back to
+    ``scheduled_start_time``, ``race_number``, or a numeric-aware ``race_id`` key so
+    e.g. race 10 never sorts before race 5.
     """
     active = predictions
     if "scratched" in active.columns:
@@ -105,10 +108,10 @@ def legs_from_predictions(predictions: pl.DataFrame) -> list[LegDistribution]:
     active = active.filter(pl.col("predicted_prob").is_not_null())
 
     has_horse_name = "horse_name" in active.columns
-    race_ids = sorted(active["race_id"].unique().to_list())
+    ordered_race_ids = _order_race_ids(active)
     legs: list[LegDistribution] = []
 
-    for leg_idx, race_id in enumerate(race_ids, start=1):
+    for leg_idx, (race_id, stored_leg_num) in enumerate(ordered_race_ids, start=1):
         leg_df = active.filter(pl.col("race_id") == race_id).sort(
             by=["predicted_prob", "start_number"],
             descending=[True, False],
@@ -127,8 +130,51 @@ def legs_from_predictions(predictions: pl.DataFrame) -> list[LegDistribution]:
             legs.append(
                 LegDistribution(
                     race_id=str(race_id),
-                    leg_number=leg_idx,
+                    leg_number=stored_leg_num if stored_leg_num is not None else leg_idx,
                     candidates=candidates,
                 )
             )
     return legs
+
+
+def _order_race_ids(df: pl.DataFrame) -> list[tuple[str, int | None]]:
+    """Return ``(race_id, leg_number)`` pairs in true game leg order."""
+    meta_cols = ["race_id"]
+    for col in ("leg_number", "scheduled_start_time", "race_number"):
+        if col in df.columns:
+            meta_cols.append(col)
+
+    race_meta = df.select(meta_cols).unique(subset=["race_id"], keep="first")
+
+    def sort_key(row: dict[str, object]) -> tuple[int, int, int, str, int, int, str, int, str]:
+        race_id = str(row["race_id"])
+        leg_num = row.get("leg_number")
+        sched = row.get("scheduled_start_time")
+        race_num = row.get("race_number")
+        prefix, parsed_num = _parse_race_id_numeric_key(race_id)
+        return (
+            0 if isinstance(leg_num, int) else 1,
+            leg_num if isinstance(leg_num, int) else 0,
+            0 if isinstance(sched, str) and sched else 1,
+            sched if isinstance(sched, str) else "",
+            0 if isinstance(race_num, int) else 1,
+            race_num if isinstance(race_num, int) else 0,
+            prefix,
+            parsed_num,
+            race_id,
+        )
+
+    rows = sorted(race_meta.iter_rows(named=True), key=sort_key)
+    result: list[tuple[str, int | None]] = []
+    for row in rows:
+        leg_num = row.get("leg_number")
+        result.append((str(row["race_id"]), leg_num if isinstance(leg_num, int) else None))
+    return result
+
+
+def _parse_race_id_numeric_key(race_id: str) -> tuple[str, int]:
+    """Split trailing numeric race number from ATG race IDs like ``2026-11-28_5_10``."""
+    prefix, sep, tail = race_id.rpartition("_")
+    if sep and tail.isdigit():
+        return prefix, int(tail)
+    return race_id, 0

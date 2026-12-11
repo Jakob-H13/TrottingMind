@@ -17,6 +17,7 @@ RACES_SCHEMA: dict[str, pl.DataType] = {
     "race_id": pl.String(),
     "game_id": pl.String(),
     "game_type": pl.String(),
+    "leg_number": pl.Int64(),
     "race_date": pl.String(),
     "race_number": pl.Int64(),
     "race_name": pl.String(),
@@ -39,6 +40,7 @@ STARTS_SCHEMA: dict[str, pl.DataType] = {
     "race_id": pl.String(),
     "game_id": pl.String(),
     "game_type": pl.String(),
+    "leg_number": pl.Int64(),
     "race_date": pl.String(),
     "start_number": pl.Int64(),
     "post_position": pl.Int64(),
@@ -94,10 +96,11 @@ def flatten_race_to_frames(
     *,
     game_id: str | None = None,
     game_type: str | None = None,
+    leg_number: int | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Convert a validated ``RaceData`` into ``(races_df, starts_df)``."""
-    race_row = _race_to_row(race, game_id=game_id, game_type=game_type)
-    start_rows = _starts_to_rows(race, game_id=game_id, game_type=game_type)
+    race_row = _race_to_row(race, game_id=game_id, game_type=game_type, leg_number=leg_number)
+    start_rows = _starts_to_rows(race, game_id=game_id, game_type=game_type, leg_number=leg_number)
     races_df = pl.DataFrame([race_row], schema=RACES_SCHEMA)
     starts_df = (
         pl.DataFrame(start_rows, schema=STARTS_SCHEMA) if start_rows else empty_starts_frame()
@@ -110,9 +113,13 @@ def flatten_game_to_frames(game: GameResponse) -> tuple[pl.DataFrame, pl.DataFra
     game_type = game.resolved_game_type()
     race_rows: list[dict[str, Any]] = []
     start_rows: list[dict[str, Any]] = []
-    for race in game.races:
-        race_rows.append(_race_to_row(race, game_id=game.id, game_type=game_type))
-        start_rows.extend(_starts_to_rows(race, game_id=game.id, game_type=game_type))
+    for leg_number, race in enumerate(game.races, start=1):
+        race_rows.append(
+            _race_to_row(race, game_id=game.id, game_type=game_type, leg_number=leg_number)
+        )
+        start_rows.extend(
+            _starts_to_rows(race, game_id=game.id, game_type=game_type, leg_number=leg_number)
+        )
 
     races_df = pl.DataFrame(race_rows, schema=RACES_SCHEMA) if race_rows else empty_races_frame()
     starts_df = (
@@ -138,12 +145,12 @@ class RaceDataStore:
     def load_races(self) -> pl.DataFrame:
         if not self.races_path.exists():
             return empty_races_frame()
-        return pl.read_parquet(self.races_path)
+        return _align_to_schema(pl.read_parquet(self.races_path), RACES_SCHEMA)
 
     def load_starts(self) -> pl.DataFrame:
         if not self.starts_path.exists():
             return empty_starts_frame()
-        return pl.read_parquet(self.starts_path)
+        return _align_to_schema(pl.read_parquet(self.starts_path), STARTS_SCHEMA)
 
     def upsert_frames(self, races_df: pl.DataFrame, starts_df: pl.DataFrame) -> tuple[int, int]:
         """Merge new race and start rows into Parquet datasets, deduplicating by primary key.
@@ -233,17 +240,31 @@ def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
     tmp_path.replace(path)
 
 
+def _align_to_schema(frame: pl.DataFrame, schema: dict[str, pl.DataType]) -> pl.DataFrame:
+    """Ensure loaded Parquet frames contain all canonical columns in order."""
+    missing = [
+        pl.lit(None, dtype=dtype).alias(col)
+        for col, dtype in schema.items()
+        if col not in frame.columns
+    ]
+    if missing:
+        frame = frame.with_columns(missing)
+    return frame.select(list(schema.keys()))
+
+
 def _race_to_row(
     race: RaceData,
     *,
     game_id: str | None,
     game_type: str | None,
+    leg_number: int | None = None,
 ) -> dict[str, Any]:
     track = race.track
     return {
         "race_id": race.id,
         "game_id": game_id,
         "game_type": game_type,
+        "leg_number": leg_number,
         "race_date": race.date,
         "race_number": race.number,
         "race_name": race.name,
@@ -268,6 +289,7 @@ def _starts_to_rows(
     *,
     game_id: str | None,
     game_type: str | None,
+    leg_number: int | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for start in race.starts:
@@ -288,6 +310,7 @@ def _starts_to_rows(
                 "race_id": race.id,
                 "game_id": game_id,
                 "game_type": game_type,
+                "leg_number": leg_number,
                 "race_date": race.date,
                 "start_number": start.number,
                 "post_position": start.post_position,

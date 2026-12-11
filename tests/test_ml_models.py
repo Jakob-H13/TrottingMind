@@ -106,3 +106,9 @@ def test_conditional_logit_and_lightgbm_outperform_uniform_and_are_deterministic
     assert preds_repeat["predicted_prob"].to_list() == pytest.approx(
         by_name["lightgbm"].predictions["predicted_prob"].to_list()
     )
+
+    # Temperature calibration and early stopping should produce valid positive parameters.
+    cl_model = ConditionalLogitModel(l2_reg=0.5, calibrate=True).fit(split.train)
+    assert 0.1 <= cl_model.temperature_ <= 10.0
+    assert 1 <= lgb_repeat.best_iteration_ <= 60
+    assert 0.1 <= lgb_repeat.temperature_ <= 10.0
